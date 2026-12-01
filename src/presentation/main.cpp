@@ -86,6 +86,18 @@ struct Result {
     std::shared_ptr<const Track> track{};
 };
 
+const char* track_reason(TrackReason reason) {
+    switch (reason) {
+    case TrackReason::competing_candidates: return "Competing candidates";
+    case TrackReason::awaiting_confirmation: return "Awaiting another matching frame";
+    case TrackReason::shot_boundary: return "Scene cut";
+    case TrackReason::new_shot: return "Outside the accepted shot";
+    case TrackReason::no_match: return "No reliable match";
+    case TrackReason::none: return "";
+    }
+    return "";
+}
+
 ImVec2 orient(ImVec2 point, int turns) {
     for (int i = 0; i < turns; ++i)
         point = {point.y, 1 - point.x};
@@ -234,8 +246,7 @@ private:
                     status_ = "No mosaic candidate found in this region.";
             }
             if (result_.track) {
-                track_ = std::move(result_.track);
-                clear_preview();
+                set_track(std::move(result_.track));
             }
             if (job_ == Job::export_video)
                 status_ = "Export complete.";
@@ -306,6 +317,9 @@ private:
 
         detection_controls();
 
+        const bool can_preview = !track_ || (track_->contains(shown_ - 1) &&
+            track_->at(shown_ - 1).status == TrackStatus::confirmed);
+        ImGui::BeginDisabled(!can_preview);
         if (ImGui::Button("Preview restoration"))
             request([this] {
                 const auto plan = edit();
@@ -316,6 +330,7 @@ private:
                     return Result{{}, std::move(frame), {}};
                 });
             });
+        ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!restored_);
         ImGui::Checkbox("Show restored", &show_restored_);
@@ -392,18 +407,8 @@ private:
                 clear_preview();
             }
         }
-        if (track_) {
-            const auto frame = track_->find(shown_ - 1);
-            const bool within_roi = frame != track_->end() &&
-                std::ranges::any_of(frame->second.regions, [this](Rect region) {
-                    return !intersect(region, roi_).empty();
-                });
-            ImGui::Text("Track: %lld-%lld of %lld-%lld | %s",
-                        static_cast<long long>(track_->begin()->first + 1),
-                        static_cast<long long>(track_->rbegin()->first + 1),
-                        static_cast<long long>(first_), static_cast<long long>(last_),
-                        within_roi ? "Tracked" : frame == track_->end() ? "Not tracked" : "Outside ROI");
-        }
+        if (track_)
+            track_controls();
         if (candidates_.empty())
             return;
 
@@ -441,6 +446,67 @@ private:
             candidates_.erase(candidates_.begin() + selected_candidate_);
             if (selected_candidate_ && selected_candidate_ >= candidates_.size())
                 --selected_candidate_;
+        }
+    }
+
+    void set_track(std::shared_ptr<const Track> track) {
+        confirmed_spans_.clear();
+        confirmed_count_ = 0;
+        for (const auto& [frame, entry] : *track) {
+            if (entry.status != TrackStatus::confirmed)
+                continue;
+            ++confirmed_count_;
+            if (!confirmed_spans_.empty() && confirmed_spans_.back().second + 1 == frame)
+                confirmed_spans_.back().second = frame;
+            else
+                confirmed_spans_.emplace_back(frame, frame);
+        }
+        track_ = std::move(track);
+        clear_preview();
+    }
+
+    void track_controls() {
+        ImGui::Text("Track: %zu/%zu confirmed", confirmed_count_, track_->size());
+        const auto frame = track_->find(shown_ - 1);
+        if (frame != track_->end()) {
+            const auto& entry = frame->second;
+            ImGui::SameLine();
+            if (entry.status == TrackStatus::confirmed) {
+                const bool inside = std::ranges::any_of(entry.region->regions, [this](Rect region) {
+                    return !intersect(region, roi_).empty();
+                });
+                ImGui::TextUnformatted(inside ? "Confirmed" : "Outside ROI");
+            } else {
+                ImGui::Text("%s | %s", entry.status == TrackStatus::review ? "Needs review" : "Undetected",
+                            track_reason(entry.reason));
+            }
+        }
+        ImGui::SetNextItemWidth(165);
+        if (ImGui::BeginCombo("##confirmed_spans", "Confirmed spans")) {
+            for (const auto& [first, last] : confirmed_spans_) {
+                char label[64];
+                std::snprintf(label, sizeof label, "%lld-%lld", static_cast<long long>(first + 1),
+                              static_cast<long long>(last + 1));
+                if (ImGui::Selectable(label) && shown_ != first + 1) {
+                    requested_ = first + 1;
+                    request([this] { load_frame(); });
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (candidates_.empty() && frame != track_->end() && frame->second.status == TrackStatus::review &&
+            frame->second.region) {
+            ImGui::SameLine();
+            if (ImGui::Button("Confirm tracked candidate")) {
+                request([this] {
+                    auto updated = std::make_shared<Track>(*track_);
+                    auto& entry = updated->at(shown_ - 1);
+                    entry.status = TrackStatus::confirmed;
+                    entry.reason = TrackReason::none;
+                    entry.source = TrackSource::manual;
+                    set_track(std::move(updated));
+                });
+            }
         }
     }
 
@@ -520,8 +586,9 @@ private:
             if (!candidates_.empty())
                 fill_mask(candidates_[selected_candidate_].regions, IM_COL32(255, 177, 62, 105));
             else if (track_) {
-                if (const auto frame = track_->find(shown_ - 1); frame != track_->end())
-                    fill_mask(frame->second.regions, IM_COL32(60, 220, 190, 90));
+                if (const auto frame = track_->find(shown_ - 1); frame != track_->end() && frame->second.region)
+                    fill_mask(frame->second.region->regions, frame->second.status == TrackStatus::confirmed
+                        ? IM_COL32(60, 220, 190, 90) : IM_COL32(255, 177, 62, 105));
             } else if (accepted_ && accepted_->ordinal == shown_ - 1)
                 fill_mask(accepted_->regions, IM_COL32(60, 220, 190, 90));
         }
@@ -548,6 +615,8 @@ private:
     Grid grid_{8, 8, 0, 0};
     std::optional<FrameMask> accepted_;
     std::shared_ptr<const Track> track_;
+    std::size_t confirmed_count_ = 0;
+    std::vector<std::pair<std::int64_t, std::int64_t>> confirmed_spans_;
     std::vector<Candidate> candidates_;
     std::size_t selected_candidate_ = 0;
     Texture original_{nullptr, SDL_DestroyTexture}, restored_{nullptr, SDL_DestroyTexture};

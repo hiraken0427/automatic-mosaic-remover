@@ -93,6 +93,49 @@ def verify_tracking(binary, tmp):
     assert changed == set(range(1, 6))
 
 
+def verify_recovery(binary, tmp):
+    width, height, count = 370, 185, 40
+    mosaic_width, mosaic_height = 88, 96
+
+    def visible(frame):
+        return 3 <= frame <= 8 or 12 <= frame <= 17 or 24 <= frame <= 34
+
+    def draw(frame, x, y):
+        left = 90 + frame * 2
+        new_shot = frame < 3 or frame >= 35
+        origins = (left,) if visible(frame) else ()
+        if frame == 22:
+            origins = (left - 52, left + 52)
+        if new_shot:
+            origins = (216,)
+        if 29 <= y < 29 + mosaic_height:
+            for origin in origins:
+                if origin <= x < origin + mosaic_width:
+                    col, row = (x - origin) // 8, (y - 29) // 12
+                    return 33 + (col * 61 + row * 41 + col * row * 7) % 174
+        if new_shot:
+            return 5 + ((x * 11 + y * 13 + x * y * 3) & 31)
+        return (x * 87 + y * 59 + x * y * 13 + 8000) & 255
+
+    raw, source, output = [tmp / name for name in ("recovery.rgb", "recovery.mkv", "recovered.mkv")]
+    gray = bytes(draw(frame, x, y) for frame in range(count) for y in range(height) for x in range(width))
+    raw.write_bytes(bytes(sample for component in gray for sample in (component,) * 3))
+    ffmpeg("-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{width}x{height}",
+           "-framerate", "25", "-i", str(raw), "-c:v", "ffv1", "-pix_fmt", "bgr0", str(source))
+    command(binary, str(source), str(output), "lossless", "recovery")
+    original, restored = rgb(source), rgb(output)
+    assert len(original) == len(restored) == width * height * count * 3
+    changed = set()
+    for i, (a, b) in enumerate(zip(original, restored)):
+        if a == b:
+            continue
+        pixel = i // 3
+        frame, y, x = pixel // (width * height), pixel // width % height, pixel % width
+        assert visible(frame) and 90 <= x - 2 * frame < 90 + mosaic_width and 29 <= y < 29 + mosaic_height
+        changed.add(frame)
+    assert changed == {frame for frame in range(count) if visible(frame)}
+
+
 def main(binary, tmp):
     raw = tmp / "fixture.rgb"
     raw.write_bytes(bytes(
@@ -132,6 +175,7 @@ def main(binary, tmp):
     assert cancelled.read_bytes() == b"existing destination"
     assert not list(tmp.glob(".mosaic-export-*"))
     verify_tracking(binary, tmp)
+    verify_recovery(binary, tmp)
     print("Preview, detection, tracking, per-frame export, VFR, audio copy, exact mask, and cancellation passed.")
 
 

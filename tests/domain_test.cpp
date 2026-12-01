@@ -170,26 +170,28 @@ void tracking_tests() {
     for (bool background_moves : {false, true}) {
         const auto next = frame(9, 7, true, background_moves);
         const auto tracked = track_next(seed, next, start);
-        assert(tracked);
-        assert(tracked->grid.width == 8 && tracked->grid.height == 12);
-        assert(tracked->grid.phase_x == 4 && tracked->grid.phase_y == 0);
+        assert(tracked.region && !tracked.ambiguous);
+        assert(tracked.region->grid.width == 8 && tracked.region->grid.height == 12);
+        assert(tracked.region->grid.phase_x == 4 && tracked.region->grid.phase_y == 0);
         const Rect moved{36, 36, 140, 132};
         int covered = 0;
-        for (auto r : tracked->regions) {
+        for (auto r : tracked.region->regions) {
             assert(intersect(r, moved) == r);
             covered += (r.right - r.left) * (r.bottom - r.top);
         }
         assert(covered >= 90 * 104 * 96 / 100);
         const auto harmonic = track_next(seed, next, {{4, 12, 3, 5}, {region}});
-        assert(harmonic && harmonic->grid.width == 4 && harmonic->grid.phase_x == 0);
-        assert(!track_next(next, frame(14, 11, false, background_moves), *tracked));
+        assert(harmonic.region && !harmonic.ambiguous && harmonic.region->grid.width == 4 &&
+               harmonic.region->grid.phase_x == 0);
+        assert(!track_next(next, frame(14, 11, false, background_moves), *tracked.region).region);
     }
 
     const auto cut = make_raster(220, 195, [](int, int) { return 8; });
-    assert(!track_next(seed, cut, start));
+    assert(scene_boundary(seed, cut));
+    assert(!track_next(seed, cut, start).region);
     std::stop_source stop;
     stop.request_stop();
-    assert(!track_next(seed, frame(9, 7, true, true), start, stop.get_token()));
+    assert(!track_next(seed, frame(9, 7, true, true), start, stop.get_token()).region);
     std::cout << "Tracking follows a moving mosaic and stops at occlusion, scene cuts, and cancellation.\n";
 }
 

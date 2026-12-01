@@ -79,7 +79,18 @@ private:
     std::optional<Frame> frame_;
 };
 
-using Track = std::map<std::int64_t, TrackRegion>;
+enum class TrackStatus { confirmed, review, undetected };
+enum class TrackReason { none, no_match, competing_candidates, awaiting_confirmation, shot_boundary, new_shot };
+enum class TrackSource { none, seed, local, wide, manual };
+
+struct TrackFrame {
+    TrackStatus status;
+    TrackReason reason;
+    TrackSource source;
+    std::optional<TrackRegion> region;
+};
+
+using Track = std::map<std::int64_t, TrackFrame>;
 
 Track track_video(const Media& media, const std::filesystem::path& source,
                   const VideoIndex& index, const Edit& edit, std::stop_token stop,

@@ -14,14 +14,6 @@ struct Shift {
     int x, y;
 };
 
-Rect bounds(const std::vector<Rect>& regions, const Raster& frame) {
-    Rect result{frame.width, frame.height, 0, 0};
-    for (auto rect : regions)
-        result = {std::min(result.left, rect.left), std::min(result.top, rect.top),
-                  std::max(result.right, rect.right), std::max(result.bottom, rect.bottom)};
-    return result;
-}
-
 Rect translated(Rect rect, Shift shift) {
     return {rect.left + shift.x, rect.top + shift.y, rect.right + shift.x, rect.bottom + shift.y};
 }
@@ -164,7 +156,7 @@ std::optional<int> aligned_phase(int period, long long predicted, int observed_p
     return distance(observed_phase) <= distance(alternative) ? observed_phase : alternative;
 }
 
-bool similar_region(const Raster& previous, const Raster& current, Rect old_bounds, Rect new_bounds) {
+double appearance_error(const Raster& previous, const Raster& current, Rect old_bounds, Rect new_bounds) {
     int difference = 0;
     constexpr int samples = 8;
     for (int row = 0; row < samples; ++row) {
@@ -176,51 +168,56 @@ bool similar_region(const Raster& previous, const Raster& current, Rect old_boun
             difference += std::abs(at(previous, old_bounds) - at(current, new_bounds));
         }
     }
-    return difference <= 24 * samples * samples;
+    return static_cast<double>(difference) / (samples * samples);
 }
 
-}
+struct Search {
+    Rect area;
+    Rect predicted;
+    int recovery_radius;
+    double max_error;
+};
 
-std::optional<TrackRegion> track_next(const Raster& previous, const Raster& current,
-                                      const TrackRegion& region, std::stop_token stop) {
-    if (previous.width != current.width || previous.height != current.height || stop.stop_requested())
-        return {};
-    const Rect image{0, 0, current.width, current.height};
-    const auto old = intersect(bounds(region.regions, previous), image);
-    if (old.empty())
-        return {};
-    const auto motion = estimate_motion(previous, current, old, stop);
-    if (stop.stop_requested() || (!motion && scene_change(previous, current)))
-        return {};
-    const auto predicted = intersect(translated(old, motion.value_or(Shift{})), image);
-    if (predicted.empty())
-        return {};
-    const int margin = std::clamp(std::max(region.grid.width, region.grid.height), displacement, 64);
-    const auto search = intersect({predicted.left - margin, predicted.top - margin,
-                                   predicted.right + margin, predicted.bottom + margin}, image);
-    auto candidates = detect(current, search, stop);
+TrackMatch select_match(const Raster& reference, const Raster& current, const TrackRegion& region,
+                        Rect old, Search search, std::stop_token stop) {
+    const auto candidates = detect(current, search.area, stop);
     const Candidate* best = nullptr;
     const Candidate* alternative = nullptr;
     Grid best_grid = region.grid;
     double best_score = 0, alternative_score = 0;
     for (const auto& candidate : candidates) {
-        const auto observed = bounds(candidate.regions, current);
-        const auto phase_x = aligned_phase(region.grid.width, static_cast<long long>(region.grid.phase_x) + observed.left - old.left,
-                                           candidate.grid.width, candidate.grid.phase_x);
-        const auto phase_y = aligned_phase(region.grid.height, static_cast<long long>(region.grid.phase_y) + observed.top - old.top,
-                                           candidate.grid.height, candidate.grid.phase_y);
+        const auto observed = track_bounds(candidate.regions);
+        const auto phase_x = aligned_phase(region.grid.width,
+            static_cast<long long>(region.grid.phase_x) + observed.left - old.left,
+            candidate.grid.width, candidate.grid.phase_x);
+        const auto phase_y = aligned_phase(region.grid.height,
+            static_cast<long long>(region.grid.phase_y) + observed.top - old.top,
+            candidate.grid.height, candidate.grid.phase_y);
         if (!phase_x || !phase_y)
             continue;
-        const auto overlap = area(intersect(predicted, observed));
-        const auto combined = area(predicted) + area(observed) - overlap;
-        if (overlap < 0.42 * combined)
+
+        const auto overlap = area(intersect(search.predicted, observed));
+        const auto combined = area(search.predicted) + area(observed) - overlap;
+        double proximity = overlap / combined;
+        if (search.recovery_radius > 0) {
+            const double distance = std::max(
+                std::abs((observed.left - search.predicted.left + observed.right - search.predicted.right) / 2.0),
+                std::abs((observed.top - search.predicted.top + observed.bottom - search.predicted.bottom) / 2.0));
+            if (distance > search.recovery_radius ||
+                std::min(area(old), area(observed)) < 0.5 * std::max(area(old), area(observed)))
+                continue;
+            proximity = 1 - distance / search.recovery_radius;
+        } else if (proximity < 0.42) {
             continue;
-        if (!motion && !similar_region(previous, current, old, observed))
+        }
+
+        const double error = appearance_error(reference, current, old, observed);
+        if (error > search.max_error)
             continue;
         const bool same_grid = candidate.grid.width == region.grid.width &&
                                candidate.grid.height == region.grid.height;
-        const auto score = overlap / combined * (0.7 + 0.3 * candidate.evidence) *
-                           (same_grid ? 1.0 : 0.88);
+        const double score = (0.55 * (1 - error / (2 * search.max_error)) + 0.45 * proximity) *
+                             (0.7 + 0.3 * candidate.evidence) * (same_grid ? 1.0 : 0.88);
         if (score > best_score) {
             alternative = best;
             alternative_score = best_score;
@@ -235,12 +232,68 @@ std::optional<TrackRegion> track_next(const Raster& previous, const Raster& curr
     }
     if (!best || stop.stop_requested())
         return {};
+    TrackRegion region_match{best_grid, best->regions};
+    bool ambiguous = false;
     if (alternative && alternative_score >= 0.9 * best_score) {
-        const auto a = bounds(best->regions, current), b = bounds(alternative->regions, current);
-        if (area(intersect(a, b)) < 0.6 * std::min(area(a), area(b)))
-            return {};
+        const auto a = track_bounds(best->regions), b = track_bounds(alternative->regions);
+        ambiguous = area(intersect(a, b)) < 0.6 * std::min(area(a), area(b));
     }
-    return TrackRegion{best_grid, best->regions};
+    return {std::move(region_match), ambiguous};
+}
+
+}
+
+Rect track_bounds(std::span<const Rect> regions) {
+    if (regions.empty())
+        return {};
+    Rect result = regions.front();
+    for (const auto rect : regions)
+        result = {std::min(result.left, rect.left), std::min(result.top, rect.top),
+                  std::max(result.right, rect.right), std::max(result.bottom, rect.bottom)};
+    return result;
+}
+
+bool same_track_position(const TrackRegion& a, const TrackRegion& b) {
+    const auto left = track_bounds(a.regions), right = track_bounds(b.regions);
+    return !left.empty() && !right.empty() &&
+           area(intersect(left, right)) >= 0.6 * std::min(area(left), area(right));
+}
+
+bool scene_boundary(const Raster& previous, const Raster& current) {
+    return previous.width != current.width || previous.height != current.height ||
+           scene_change(previous, current);
+}
+
+TrackMatch track_next(const Raster& previous, const Raster& current, const TrackRegion& region,
+                      std::stop_token stop) {
+    if (previous.width != current.width || previous.height != current.height || stop.stop_requested())
+        return {};
+    const Rect image{0, 0, current.width, current.height};
+    const auto old = intersect(track_bounds(region.regions), image);
+    if (old.empty())
+        return {};
+    const auto motion = estimate_motion(previous, current, old, stop);
+    if (stop.stop_requested() || (!motion && scene_boundary(previous, current)))
+        return {};
+    const auto predicted = intersect(translated(old, motion.value_or(Shift{})), image);
+    if (predicted.empty())
+        return {};
+    const int margin = std::clamp(std::max(region.grid.width, region.grid.height), displacement, 64);
+    const auto search = intersect({predicted.left - margin, predicted.top - margin,
+                                   predicted.right + margin, predicted.bottom + margin}, image);
+    return select_match(previous, current, region, old, {search, predicted, 0, motion ? 42.0 : 24.0}, stop);
+}
+
+TrackMatch find_track(const Raster& reference, const Raster& current, const TrackRegion& region,
+                      Rect roi, int dx, int dy, std::int64_t gap, std::stop_token stop) {
+    const Rect image{0, 0, current.width, current.height};
+    const auto old = intersect(track_bounds(region.regions), image);
+    const auto search = intersect(roi, image);
+    if (old.empty() || search.empty() || stop.stop_requested())
+        return {};
+    const int reach = displacement + 8 * static_cast<int>(std::clamp<std::int64_t>(gap, 1, 12));
+    const auto predicted = translated(old, {dx, dy});
+    return select_match(reference, current, region, old, {search, predicted, reach, 22}, stop);
 }
 
 }
