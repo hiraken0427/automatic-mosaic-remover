@@ -4,6 +4,45 @@
 #include <stdexcept>
 #include <string_view>
 
+namespace {
+
+void verify_indexed(const mosaic::Media& media, const std::filesystem::path& input,
+                    const mosaic::VideoIndex& index) {
+    using namespace mosaic;
+    if (!index.seek)
+        throw std::runtime_error("The fixture did not produce an independent seek anchor.");
+    auto reader = media.open(input);
+    std::vector<Frame> sequential;
+    while (auto frame = reader->next())
+        sequential.push_back(std::move(*frame));
+    const auto compare = [&](const Frame& frame, std::int64_t ordinal) {
+        const auto& expected = sequential.at(static_cast<std::size_t>(ordinal));
+        if (frame.ordinal != expected.ordinal || frame.pts != expected.pts ||
+            frame.duration != expected.duration || frame.raster.pixels != expected.raster.pixels)
+            throw std::runtime_error("Indexed and sequential decoding differ.");
+    };
+
+    const auto anchor = index.seek->anchors.back();
+    IndexedReader indexed(media, input, index);
+    for (auto ordinal = index.frames; ordinal-- > 0;)
+        compare(indexed.read(ordinal, {}), ordinal);
+    compare(indexed.read(anchor, {}), anchor);
+    compare(indexed.read(index.frames - 1, {}), index.frames - 1);
+    if (indexed.metrics().seek_successes < 2 || indexed.metrics().seek_fallbacks)
+        throw std::runtime_error("Native seeking was not exercised.");
+
+    auto invalid = index;
+    auto timing = std::make_shared<SeekIndex>(*index.seek);
+    timing->timeline.at(static_cast<std::size_t>(anchor)).duration++;
+    invalid.seek = std::move(timing);
+    IndexedReader fallback(media, input, invalid);
+    compare(fallback.read(anchor, {}), anchor);
+    if (fallback.metrics().seek_fallbacks != 1 || fallback.metrics().seek_successes)
+        throw std::runtime_error("An inconsistent seek index did not use the sequential fallback.");
+}
+
+}
+
 int main(int argc, char** argv) {
     using namespace mosaic;
     if (argc != 5)
@@ -11,8 +50,31 @@ int main(int argc, char** argv) {
     try {
         FFmpegMedia media;
         const std::filesystem::path input = argv[1], output = argv[2];
-        const auto index = index_video(media, input, {}, [](auto) {});
         const std::string_view mode = argv[4];
+        if (mode == "duplicate-presentation-time") {
+            try {
+                index_video(media, input, {}, [](auto) {});
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()).find("non-increasing display timestamps") != std::string_view::npos)
+                    return 0;
+                throw;
+            }
+            throw std::runtime_error("Duplicate timestamps unexpectedly produced a display index.");
+        }
+        const auto index = index_video(media, input, {}, [](auto) {});
+        if (mode == "indexed") {
+            verify_indexed(media, input, index);
+            return 0;
+        }
+        if (mode == "open-gop") {
+            if (index.seek)
+                throw std::runtime_error("An open-GOP recovery point was indexed as an independent anchor.");
+            IndexedReader reader(media, input, index);
+            const auto last = reader.read(index.frames - 1, {});
+            if (last.ordinal != index.frames - 1 || last.raster.pixels.empty() || reader.metrics().seek_successes)
+                throw std::runtime_error("The open-GOP fixture did not use sequential decoding.");
+            return 0;
+        }
         const bool recovery = mode == "recovery";
         if (index.frames != (recovery ? 40 : 8) ||
             (!index.info.has_audio && mode != "tracked" && !recovery))
@@ -56,11 +118,16 @@ int main(int argc, char** argv) {
             track = track_video(media, input, index, edit, {}, [&](auto count) { checked = count; });
             if (checked != 38 || track->size() != 38)
                 throw std::runtime_error("Tracking did not examine every requested frame.");
+            const auto baseline = track_video(media, input, index, edit, {}, [](auto) {},
+                                              {ScanPolicy::recovery, false});
             for (auto ordinal = edit.first; ordinal < edit.end; ++ordinal) {
                 const bool visible = (3 <= ordinal && ordinal <= 8) ||
                                      (12 <= ordinal && ordinal <= 17) ||
                                      (24 <= ordinal && ordinal <= 34);
-                if ((track->at(ordinal).status == TrackStatus::confirmed) != visible)
+                const auto& actual = track->at(ordinal);
+                const auto& expected = baseline.at(ordinal);
+                if ((actual.status == TrackStatus::confirmed) != visible || actual.status != expected.status ||
+                    actual.reason != expected.reason || (visible && actual.region->regions != expected.region->regions))
                     throw std::runtime_error("Unexpected confirmation for frame " + std::to_string(ordinal));
             }
             if (track->at(8).source != TrackSource::wide || track->at(24).source != TrackSource::wide)

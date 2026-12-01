@@ -149,12 +149,13 @@ def main(binary, tmp):
            "-framerate", "25", "-i", str(raw), "-itsoffset", "0.08",
            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4:sample_rate=48000",
            "-vf", "setpts=if(lt(N\\,4)\\,N\\,2*N-3)", "-fps_mode", "vfr",
-           "-c:v", "ffv1", "-pix_fmt", "bgr0", "-c:a", "pcm_s16le", str(source))
+           "-c:v", "ffv1", "-g", "3", "-pix_fmt", "bgr0", "-c:a", "pcm_s16le", str(source))
 
     lossless = tmp / "restored.mkv"
     command(binary, str(source), str(lossless), "lossless", "export")
     verify_media(source, lossless)
     verify_mask(source, lossless)
+    command(binary, str(source), str(lossless), "lossless", "indexed")
 
     detected = tmp / "detected.mkv"
     command(binary, str(source), str(detected), "lossless", "detected")
@@ -163,11 +164,23 @@ def main(binary, tmp):
 
     compressed = tmp / "reordered.mp4"
     ffmpeg("-i", str(source), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3",
-           "-x264-params", "b-adapt=0", "-fps_mode", "passthrough", "-c:a", "aac", str(compressed))
+           "-x264-params", "b-adapt=0", "-g", "4", "-fps_mode", "passthrough", "-c:a", "aac", str(compressed))
     assert any(f.get("pict_type") == "B" for f in probe(compressed, "v:0")["frames"])
     mp4 = tmp / "restored.mp4"
     command(binary, str(compressed), str(mp4), "mp4", "export")
     verify_media(compressed, mp4)
+    command(binary, str(compressed), str(mp4), "lossless", "indexed")
+
+    open_gop = tmp / "open-gop.mp4"
+    ffmpeg("-i", str(source), "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "4",
+           "-x264-params", "open-gop=1:scenecut=0:b-adapt=0", "-fps_mode", "passthrough", str(open_gop))
+    assert sum(f.get("key_frame", 0) for f in probe(open_gop, "v:0")["frames"]) > 1
+    command(binary, str(open_gop), str(mp4), "lossless", "open-gop")
+
+    duplicate = tmp / "duplicate.mkv"
+    ffmpeg("-i", str(source), "-an", "-vf", "setpts=floor(N/2)", "-fps_mode", "passthrough",
+           "-c:v", "ffv1", str(duplicate))
+    command(binary, str(duplicate), str(lossless), "lossless", "duplicate-presentation-time")
 
     cancelled = tmp / "keep.mkv"
     cancelled.write_bytes(b"existing destination")
@@ -176,7 +189,7 @@ def main(binary, tmp):
     assert not list(tmp.glob(".mosaic-export-*"))
     verify_tracking(binary, tmp)
     verify_recovery(binary, tmp)
-    print("Preview, detection, tracking, per-frame export, VFR, audio copy, exact mask, and cancellation passed.")
+    print("Indexed reads, seek fallback, tracking, export, VFR, audio copy, exact mask, and cancellation passed.")
 
 
 if __name__ == "__main__":

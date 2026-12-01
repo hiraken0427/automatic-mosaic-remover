@@ -15,13 +15,96 @@ VideoIndex index_video(const Media& media, const std::filesystem::path& source,
     check_cancelled(stop);
     auto reader = media.open(source);
     VideoIndex index{reader->info(), 0};
-    while (reader->next(false)) {
+    auto seek = std::make_shared<SeekIndex>();
+    bool native_timeline = true;
+    while (auto frame = reader->next(false)) {
         check_cancelled(stop);
+        if (native_timeline && frame->native_timestamp) {
+            seek->timeline.push_back({frame->pts, frame->duration});
+            if (frame->seek_anchor)
+                seek->anchors.push_back(frame->ordinal);
+        } else if (native_timeline) {
+            native_timeline = false;
+            seek.reset();
+        }
         progress(++index.frames);
     }
     if (!index.frames)
         throw std::runtime_error("The video has no readable frames.");
+    if (seek && !seek->anchors.empty() && seek->anchors.back() > 0)
+        index.seek = std::move(seek);
     return index;
+}
+
+IndexedReader::IndexedReader(const Media& media, std::filesystem::path source,
+                             const VideoIndex& index, bool allow_seek)
+    : media_(media), source_(std::move(source)), index_(index), allow_seek_(allow_seek) {}
+
+Frame IndexedReader::decode_to(std::int64_t ordinal, std::stop_token stop) {
+    while (next_ <= ordinal) {
+        check_cancelled(stop);
+        auto frame = reader_->next(next_ == ordinal);
+        if (!frame)
+            throw std::runtime_error("The source frame count changed. Reopen the video.");
+        ++metrics_.frames;
+        if (frame->ordinal != next_)
+            throw std::runtime_error("The decoder returned an unexpected frame.");
+        if (verifying_) {
+            const auto timing = index_.seek->timeline.at(static_cast<std::size_t>(next_));
+            if (frame->pts != timing.pts || frame->duration != timing.duration || !frame->native_timestamp ||
+                (expect_anchor_ && !frame->seek_anchor))
+                throw std::runtime_error("The seek did not match the display index.");
+            expect_anchor_ = false;
+        }
+        if (next_++ == ordinal)
+            return std::move(*frame);
+    }
+    throw std::logic_error("The requested frame precedes the decoder.");
+}
+
+Frame IndexedReader::read(std::int64_t ordinal, std::stop_token stop) {
+    if (ordinal < 0 || ordinal >= index_.frames)
+        throw std::invalid_argument("Select a frame inside the video.");
+    check_cancelled(stop);
+    bool attempted = false;
+    if (!reader_ || ordinal < next_) {
+        reader_ = media_.open(source_);
+        next_ = 0;
+        verifying_ = false;
+        if (allow_seek_ && index_.seek) {
+            const auto& anchors = index_.seek->anchors;
+            const auto after = std::ranges::upper_bound(anchors, ordinal);
+            if (after != anchors.begin() && *(after - 1) > 0) {
+                const auto anchor = *(after - 1);
+                const auto timing = index_.seek->timeline.at(static_cast<std::size_t>(anchor));
+                attempted = true;
+                if (reader_->seek(anchor, timing.pts)) {
+                    next_ = anchor;
+                    verifying_ = expect_anchor_ = true;
+                } else {
+                    ++metrics_.seek_fallbacks;
+                    allow_seek_ = false;
+                    reader_ = media_.open(source_);
+                }
+            }
+        }
+    }
+
+    try {
+        auto frame = decode_to(ordinal, stop);
+        if (attempted && verifying_)
+            ++metrics_.seek_successes;
+        return frame;
+    } catch (const std::runtime_error&) {
+        check_cancelled(stop);
+        if (!verifying_)
+            throw;
+        ++metrics_.seek_fallbacks;
+        verifying_ = allow_seek_ = false;
+        reader_ = media_.open(source_);
+        next_ = 0;
+        return decode_to(ordinal, stop);
+    }
 }
 
 Frame Preview::frame(const Media& media, const std::filesystem::path& source,
@@ -50,32 +133,13 @@ std::vector<Candidate> Preview::candidates(const Media& media, const std::filesy
 
 namespace {
 
-std::unique_ptr<Reader> open_at(const Media& media, const std::filesystem::path& source,
-                                std::int64_t ordinal, std::stop_token stop) {
-    check_cancelled(stop);
-    auto reader = media.open(source);
-    for (std::int64_t i = 0; i < ordinal; ++i) {
-        check_cancelled(stop);
-        if (!reader->next(false))
-            throw std::runtime_error("The source frame count changed. Reopen the video.");
-    }
-    return reader;
-}
-
-Frame read_frame(Reader& reader, std::int64_t ordinal, std::stop_token stop) {
-    check_cancelled(stop);
-    auto frame = reader.next();
-    if (!frame || frame->ordinal != ordinal)
-        throw std::runtime_error("The source frame count changed. Reopen the video.");
-    return std::move(*frame);
-}
-
 class TrackPass {
 public:
     TrackPass(Track& result, std::shared_ptr<const Frame> seed, Rect roi, std::stop_token stop,
-              const Progress& progress)
+              const Progress& progress, TrackMetrics& metrics, ScanPolicy policy, double time_base)
         : result_(result), reference_(seed), previous_(std::move(seed)), roi_(roi), stop_(stop),
-          progress_(progress) {}
+          progress_(progress), metrics_(metrics), policy_(policy), time_base_(time_base),
+          last_wide_pts_(reference_->pts), last_wide_frame_(reference_->ordinal) {}
 
     void advance(Frame frame) {
         auto current = std::make_shared<const Frame>(std::move(frame));
@@ -89,13 +153,42 @@ public:
     }
 
 private:
+    std::vector<Candidate> scan(const Frame& frame, Rect area) {
+        if (area.empty())
+            return {};
+        const auto start = std::chrono::steady_clock::now();
+        auto candidates = detect(frame.raster, area, stop_);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (area == roi_) {
+            ++metrics_.wide_searches;
+            metrics_.wide_time += elapsed;
+            last_wide_pts_ = frame.pts;
+            last_wide_frame_ = frame.ordinal;
+        } else {
+            ++metrics_.local_searches;
+            metrics_.local_time += elapsed;
+        }
+        return candidates;
+    }
+
+    TrackMatch local_match(const Frame& previous, const Frame& current, const TrackRegion& region) {
+        const auto start = std::chrono::steady_clock::now();
+        auto result = track_next(previous.raster, current.raster, region, stop_);
+        ++metrics_.local_searches;
+        metrics_.local_time += std::chrono::steady_clock::now() - start;
+        return result;
+    }
+
     TrackFrame inspect(const std::shared_ptr<const Frame>& current) {
         const bool cut = scene_boundary(previous_->raster, current->raster);
+        const bool full = policy_ == ScanPolicy::full;
+        std::vector<Candidate> wide;
+        if (full || cut)
+            wide = scan(*current, roi_);
         if (cut) {
             seed_shot_ = false;
-            auto candidates = detect(current->raster, roi_, stop_);
-            if (!candidates.empty()) {
-                auto& first = candidates.front();
+            if (!wide.empty()) {
+                auto& first = wide.front();
                 return {TrackStatus::review, TrackReason::shot_boundary, TrackSource::wide,
                         TrackRegion{first.grid, std::move(first.regions)}};
             }
@@ -105,12 +198,23 @@ private:
                     TrackSource::none, {}};
 
         const auto& last = *result_.at(reference_->ordinal).region;
+        const auto& previous = result_.at(previous_->ordinal);
         const auto gap = std::abs(current->ordinal - reference_->ordinal);
+        const bool hybrid = policy_ == ScanPolicy::hybrid;
+        const bool periodic = hybrid &&
+            std::abs(static_cast<long double>(current->pts) - last_wide_pts_) * time_base_ >= 0.5;
         TrackMatch local;
-        if (gap == 1) {
-            local = track_next(reference_->raster, current->raster, last, stop_);
-            if (local.region && !local.ambiguous)
-                return {TrackStatus::confirmed, TrackReason::none, TrackSource::local, std::move(local.region)};
+        if (!full && gap == 1) {
+            local = local_match(*reference_, *current, last);
+            if (local.region && !local.ambiguous) {
+                // A stable local mask already supplies this frame's grid confirmation.
+                const auto before = track_bounds(last.regions), after = track_bounds(local.region->regions);
+                const bool stable = same_track_position(last, *local.region) &&
+                    std::abs((after.right - after.left) - (before.right - before.left)) <= last.grid.width &&
+                    std::abs((after.bottom - after.top) - (before.bottom - before.top)) <= last.grid.height;
+                if (!periodic || stable)
+                    return {TrackStatus::confirmed, TrackReason::none, TrackSource::local, std::move(local.region)};
+            }
         }
 
         const auto& raster = current->raster;
@@ -118,7 +222,35 @@ private:
         const double width = raster.width, height = raster.height;
         const int dx = static_cast<int>(std::clamp(velocity_x_ * reach, -width, width));
         const int dy = static_cast<int>(std::clamp(velocity_y_ * reach, -height, height));
-        auto match = find_track(reference_->raster, raster, last, roi_, dx, dy, gap, stop_);
+        const auto associate = [&](const std::vector<Candidate>& candidates) {
+            return find_track(reference_->raster, raster, last, candidates, dx, dy, gap, stop_);
+        };
+
+        TrackMatch match;
+        const bool bounded = hybrid && !periodic && gap >= 8 &&
+            previous.status == TrackStatus::undetected &&
+            std::abs(current->ordinal - last_wide_frame_) < 4;
+        if (bounded) {
+            const auto search = recovery_area(last, roi_, dx, dy, gap);
+            auto candidates = scan(*current, search);
+            match = associate(candidates);
+            if (match.region && search != roi_)
+                match = associate(scan(*current, roi_));
+        } else {
+            if (!full)
+                wide = scan(*current, roi_);
+            match = associate(wide);
+        }
+
+        if (local.region && !local.ambiguous) {
+            if (match.region && !same_track_position(*local.region, *match.region))
+                return {TrackStatus::review, TrackReason::competing_candidates, TrackSource::wide,
+                        std::move(match.region)};
+            return {TrackStatus::confirmed, TrackReason::none, TrackSource::local, std::move(local.region)};
+        }
+        if (full && gap == 1 && match.region && !match.ambiguous &&
+            same_track_position(last, *match.region))
+            return {TrackStatus::confirmed, TrackReason::none, TrackSource::wide, std::move(match.region)};
         if (!match.region) {
             if (local.ambiguous)
                 return {TrackStatus::review, TrackReason::competing_candidates, TrackSource::local,
@@ -129,13 +261,13 @@ private:
             return {TrackStatus::review, TrackReason::competing_candidates, TrackSource::wide,
                     std::move(match.region)};
 
-        auto& previous = result_.at(previous_->ordinal);
         if (previous.reason == TrackReason::awaiting_confirmation) {
-            auto follows = track_next(previous_->raster, raster, *previous.region, stop_);
+            auto follows = local_match(*previous_, *current, *previous.region);
             if (follows.region && !follows.ambiguous && same_track_position(*follows.region, *match.region)) {
-                previous.status = TrackStatus::confirmed;
-                previous.reason = TrackReason::none;
-                update_reference(previous_, *previous.region);
+                auto& confirmed = result_.at(previous_->ordinal);
+                confirmed.status = TrackStatus::confirmed;
+                confirmed.reason = TrackReason::none;
+                update_reference(previous_, *confirmed.region);
                 return {TrackStatus::confirmed, TrackReason::none, TrackSource::wide, std::move(match.region)};
             }
         }
@@ -157,6 +289,10 @@ private:
     Rect roi_;
     std::stop_token stop_;
     const Progress& progress_;
+    TrackMetrics& metrics_;
+    ScanPolicy policy_;
+    double time_base_;
+    std::int64_t last_wide_pts_, last_wide_frame_;
     double velocity_x_ = 0, velocity_y_ = 0;
     bool seed_shot_ = true;
 };
@@ -165,7 +301,7 @@ private:
 
 Track track_video(const Media& media, const std::filesystem::path& source,
                   const VideoIndex& index, const Edit& edit, std::stop_token stop,
-                  const Progress& progress) {
+                  const Progress& progress, TrackOptions options, TrackMetrics* output_metrics) {
     validate(edit, {index.info.width, index.info.height, 0, {}});
     if (edit.end > index.frames || !edit.mask || edit.mask->ordinal < edit.first ||
         edit.mask->ordinal >= edit.end)
@@ -181,39 +317,55 @@ Track track_video(const Media& media, const std::filesystem::path& source,
         throw std::invalid_argument("Include the accepted mask in the ROI.");
 
     const auto seed_ordinal = edit.mask->ordinal;
-    auto reader = open_at(media, source, seed_ordinal, stop);
-    const auto seed = std::make_shared<const Frame>(read_frame(*reader, seed_ordinal, stop));
+    TrackMetrics metrics;
+    IndexedReader reader(media, source, index, options.seek);
+    const auto read = [&](std::int64_t ordinal) {
+        const auto start = std::chrono::steady_clock::now();
+        auto frame = reader.read(ordinal, stop);
+        metrics.decode_time += std::chrono::steady_clock::now() - start;
+        return frame;
+    };
+    const auto seed = std::make_shared<const Frame>(read(seed_ordinal));
     if (seed->raster.width != index.info.width || seed->raster.height != index.info.height)
         throw std::runtime_error("The source dimensions changed. Reopen the video.");
     Track result;
     result.emplace(seed_ordinal,
                    TrackFrame{TrackStatus::confirmed, TrackReason::none, TrackSource::seed, std::move(initial)});
     progress(1);
+    const auto frame_bytes = seed->raster.pixels.size();
+    const double time_base = static_cast<double>(index.info.time_base_num) / index.info.time_base_den;
+    metrics.peak_raster_bytes = frame_bytes *
+        static_cast<std::size_t>(std::min<std::int64_t>(4, edit.end - edit.first));
     {
-        TrackPass pass(result, seed, edit.roi, stop, progress);
+        TrackPass pass(result, seed, edit.roi, stop, progress, metrics, options.policy, time_base);
         for (auto ordinal = seed_ordinal + 1; ordinal < edit.end; ++ordinal)
-            pass.advance(read_frame(*reader, ordinal, stop));
+            pass.advance(read(ordinal));
     }
-    reader.reset();
 
     // Decode backward-tracking batches in presentation order and reuse their buffers.
     constexpr std::size_t cache_bytes = 64 * 1024 * 1024;
     const auto batch_size = static_cast<std::int64_t>(
-        std::clamp<std::size_t>(cache_bytes / std::max<std::size_t>(1, seed->raster.pixels.size()), 1, 128));
-    TrackPass pass(result, seed, edit.roi, stop, progress);
+        std::clamp<std::size_t>(cache_bytes / std::max<std::size_t>(1, frame_bytes), 1, 128));
+    TrackPass pass(result, seed, edit.roi, stop, progress, metrics, options.policy, time_base);
     for (auto end = seed_ordinal; end > edit.first;) {
         const auto first = std::max(edit.first, end - batch_size);
-        auto batch_reader = open_at(media, source, first, stop);
         std::vector<Frame> batch;
         batch.reserve(static_cast<std::size_t>(end - first));
+        // The seed and up to two frames from the previous batch can remain live.
+        const auto live_frames = std::min<std::int64_t>(edit.end - edit.first, end - first + 3);
+        metrics.peak_raster_bytes = std::max(metrics.peak_raster_bytes,
+                                             frame_bytes * static_cast<std::size_t>(live_frames));
         for (auto ordinal = first; ordinal < end; ++ordinal)
-            batch.push_back(read_frame(*batch_reader, ordinal, stop));
+            batch.push_back(read(ordinal));
 
         for (auto it = batch.rbegin(); it != batch.rend(); ++it)
             pass.advance(std::move(*it));
         end = first;
     }
     check_cancelled(stop);
+    metrics.decode = reader.metrics();
+    if (output_metrics)
+        *output_metrics = metrics;
     return result;
 }
 

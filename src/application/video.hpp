@@ -2,6 +2,7 @@
 
 #include "domain/tracking.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -25,6 +26,8 @@ struct Frame {
     std::int64_t ordinal;
     std::int64_t pts;
     std::int64_t duration;
+    bool native_timestamp = true;
+    bool seek_anchor = false;
 };
 
 enum class Profile { mp4, lossless };
@@ -41,6 +44,7 @@ public:
     virtual ~Reader() = default;
     virtual VideoInfo info() const = 0;
     virtual std::optional<Frame> next(bool pixels = true) = 0;
+    virtual bool seek(std::int64_t, std::int64_t) { return false; }
 };
 
 class Writer {
@@ -58,14 +62,48 @@ public:
                                            const ExportOptions& options) const = 0;
 };
 
+struct FrameTiming {
+    std::int64_t pts, duration;
+};
+
+struct SeekIndex {
+    std::vector<FrameTiming> timeline;
+    std::vector<std::int64_t> anchors;
+};
+
 struct VideoIndex {
     VideoInfo info;
     std::int64_t frames;
+    std::shared_ptr<const SeekIndex> seek{};
 };
 
 using Progress = std::function<void(std::int64_t)>;
 VideoIndex index_video(const Media& media, const std::filesystem::path& source,
                        std::stop_token stop, const Progress& progress);
+
+struct DecodeMetrics {
+    std::uint64_t frames = 0;
+    std::uint64_t seek_successes = 0;
+    std::uint64_t seek_fallbacks = 0;
+};
+
+class IndexedReader {
+public:
+    IndexedReader(const Media& media, std::filesystem::path source,
+                  const VideoIndex& index, bool allow_seek = true);
+    Frame read(std::int64_t ordinal, std::stop_token stop);
+    const DecodeMetrics& metrics() const { return metrics_; }
+
+private:
+    Frame decode_to(std::int64_t ordinal, std::stop_token stop);
+    const Media& media_;
+    std::filesystem::path source_;
+    VideoIndex index_;
+    std::unique_ptr<Reader> reader_;
+    std::int64_t next_ = 0;
+    bool allow_seek_, verifying_ = false, expect_anchor_ = false;
+    DecodeMetrics metrics_;
+};
 
 class Preview {
 public:
@@ -92,9 +130,23 @@ struct TrackFrame {
 
 using Track = std::map<std::int64_t, TrackFrame>;
 
+enum class ScanPolicy { recovery, hybrid, full };
+
+struct TrackOptions {
+    ScanPolicy policy = ScanPolicy::hybrid;
+    bool seek = true;
+};
+
+struct TrackMetrics {
+    DecodeMetrics decode;
+    std::chrono::nanoseconds decode_time{}, local_time{}, wide_time{};
+    std::uint64_t local_searches = 0, wide_searches = 0;
+    std::size_t peak_raster_bytes = 0;
+};
+
 Track track_video(const Media& media, const std::filesystem::path& source,
                   const VideoIndex& index, const Edit& edit, std::stop_token stop,
-                  const Progress& progress);
+                  const Progress& progress, TrackOptions options = {}, TrackMetrics* metrics = nullptr);
 void restore_frame(Frame& frame, const Edit& edit, const Track* track,
                    int iterations, std::stop_token stop);
 

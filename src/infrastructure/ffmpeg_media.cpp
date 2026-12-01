@@ -105,6 +105,38 @@ int color_matrix(AVColorSpace space) {
     }
 }
 
+bool is_idr(const AVPacket& packet, const AVCodecParameters& codec) {
+    const auto* data = packet.data;
+    const auto size = static_cast<std::size_t>(packet.size);
+    if (codec.extradata_size >= 5 && codec.extradata[0] == 1) {
+        const auto prefix = static_cast<std::size_t>((codec.extradata[4] & 3) + 1);
+        for (std::size_t offset = 0; offset + prefix < size;) {
+            std::uint32_t length = 0;
+            for (std::size_t i = 0; i < prefix; ++i)
+                length = (length << 8) | data[offset++];
+            if (!length || length > size - offset)
+                return false;
+            if ((data[offset] & 31) == 5)
+                return true;
+            offset += length;
+        }
+    } else {
+        for (std::size_t i = 0; i + 3 < size; ++i)
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && (data[i + 3] & 31) == 5)
+                return true;
+    }
+    return false;
+}
+
+bool independent_packet(const AVPacket& packet, const AVCodecParameters& codec) {
+    if (!(packet.flags & AV_PKT_FLAG_KEY))
+        return false;
+    return codec.codec_id == AV_CODEC_ID_FFV1 ||
+           (codec.codec_id == AV_CODEC_ID_H264 && is_idr(packet, codec));
+}
+
+int seek_marker;
+
 class FFmpegReader final : public Reader {
 public:
     explicit FFmpegReader(const std::filesystem::path& path)
@@ -116,6 +148,7 @@ public:
         decoder_.reset(allocated(avcodec_alloc_context3(codec)));
         check(avcodec_parameters_to_context(decoder_.get(), params), "Configure video decoder");
         decoder_->pkt_timebase = input_->streams[stream_]->time_base;
+        decoder_->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
         check(avcodec_open2(decoder_.get(), codec, nullptr), "Start video decoder");
         if (decoder_->width <= 0 || decoder_->height <= 0 ||
             decoder_->width > std::numeric_limits<int>::max() / 3)
@@ -137,6 +170,19 @@ public:
                 audio_stream(input_.get(), stream_) >= 0};
     }
 
+    bool seek(std::int64_t ordinal, std::int64_t pts) override {
+        if (av_seek_frame(input_.get(), stream_, pts, AVSEEK_FLAG_BACKWARD) < 0)
+            return false;
+        avcodec_flush_buffers(decoder_.get());
+        av_packet_unref(packet_.get());
+        av_frame_unref(decoded_.get());
+        ordinal_ = ordinal;
+        width_ = decoder_->width;
+        height_ = decoder_->height;
+        previous_pts_ = previous_duration_ = 0;
+        return true;
+    }
+
     std::optional<Frame> next(bool pixels) override {
         while (true) {
             av_frame_unref(decoded_.get());
@@ -152,8 +198,11 @@ public:
                 av_packet_unref(packet_.get());
                 read = av_read_frame(input_.get(), packet_.get());
             } while (read >= 0 && packet_->stream_index != stream_);
-            if (read != AVERROR_EOF)
+            if (read != AVERROR_EOF) {
                 check(read, "Read video packet");
+                if (independent_packet(*packet_, *input_->streams[stream_]->codecpar))
+                    packet_->opaque = &seek_marker;
+            }
             check(avcodec_send_packet(decoder_.get(), read < 0 ? nullptr : packet_.get()),
                   "Send video packet");
         }
@@ -176,14 +225,17 @@ private:
             ? std::max<std::int64_t>(1, av_rescale_q(1, av_inv_q(rate), stream.time_base)) : 1;
         const auto duration = image.duration > 0 ? image.duration : fallback;
         auto pts = image.best_effort_timestamp;
-        if (pts == AV_NOPTS_VALUE)
-            pts = ordinal_ ? previous_pts_ + previous_duration_
+        const bool native_timestamp = pts != AV_NOPTS_VALUE;
+        if (!native_timestamp)
+            pts = previous_duration_ ? previous_pts_ + previous_duration_
                            : (stream.start_time == AV_NOPTS_VALUE ? 0 : stream.start_time);
-        if (ordinal_ && pts <= previous_pts_)
+        if (previous_duration_ && pts <= previous_pts_)
             throw std::runtime_error("The video contains non-increasing display timestamps.");
         previous_pts_ = pts;
         previous_duration_ = duration;
-        Frame result{{image.width, image.height, image.width * 3, {}}, ordinal_++, pts, duration};
+        const bool seek_anchor = native_timestamp && (image.flags & AV_FRAME_FLAG_KEY) && image.opaque == &seek_marker;
+        Frame result{{image.width, image.height, image.width * 3, {}}, ordinal_++, pts, duration,
+                     native_timestamp, seek_anchor};
         if (!pixels)
             return result;
 

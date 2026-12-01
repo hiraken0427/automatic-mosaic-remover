@@ -23,6 +23,8 @@ bool scene_boundary(const Raster& previous, const Raster& current);
 TrackMatch track_next(const Raster& previous, const Raster& current, const TrackRegion& region,
                       std::stop_token stop = {});
 TrackMatch find_track(const Raster& reference, const Raster& current, const TrackRegion& region,
-                      Rect roi, int dx, int dy, std::int64_t gap, std::stop_token stop);
+                      std::span<const Candidate> candidates, int dx, int dy, std::int64_t gap,
+                      std::stop_token stop);
+Rect recovery_area(const TrackRegion& region, Rect roi, int dx, int dy, std::int64_t gap);
 
 }

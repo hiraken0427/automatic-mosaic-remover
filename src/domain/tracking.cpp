@@ -172,15 +172,13 @@ double appearance_error(const Raster& previous, const Raster& current, Rect old_
 }
 
 struct Search {
-    Rect area;
     Rect predicted;
     int recovery_radius;
     double max_error;
 };
 
 TrackMatch select_match(const Raster& reference, const Raster& current, const TrackRegion& region,
-                        Rect old, Search search, std::stop_token stop) {
-    const auto candidates = detect(current, search.area, stop);
+                        Rect old, Search search, std::span<const Candidate> candidates, std::stop_token stop) {
     const Candidate* best = nullptr;
     const Candidate* alternative = nullptr;
     Grid best_grid = region.grid;
@@ -281,19 +279,36 @@ TrackMatch track_next(const Raster& previous, const Raster& current, const Track
     const int margin = std::clamp(std::max(region.grid.width, region.grid.height), displacement, 64);
     const auto search = intersect({predicted.left - margin, predicted.top - margin,
                                    predicted.right + margin, predicted.bottom + margin}, image);
-    return select_match(previous, current, region, old, {search, predicted, 0, motion ? 42.0 : 24.0}, stop);
+    const auto candidates = detect(current, search, stop);
+    return select_match(previous, current, region, old, {predicted, 0, motion ? 42.0 : 24.0}, candidates, stop);
+}
+
+namespace {
+
+int recovery_radius(std::int64_t gap) {
+    return displacement + 8 * static_cast<int>(std::clamp<std::int64_t>(gap, 1, 12));
+}
+
 }
 
 TrackMatch find_track(const Raster& reference, const Raster& current, const TrackRegion& region,
-                      Rect roi, int dx, int dy, std::int64_t gap, std::stop_token stop) {
+                      std::span<const Candidate> candidates, int dx, int dy, std::int64_t gap,
+                      std::stop_token stop) {
     const Rect image{0, 0, current.width, current.height};
     const auto old = intersect(track_bounds(region.regions), image);
-    const auto search = intersect(roi, image);
-    if (old.empty() || search.empty() || stop.stop_requested())
+    if (old.empty() || stop.stop_requested())
         return {};
-    const int reach = displacement + 8 * static_cast<int>(std::clamp<std::int64_t>(gap, 1, 12));
     const auto predicted = translated(old, {dx, dy});
-    return select_match(reference, current, region, old, {search, predicted, reach, 22}, stop);
+    return select_match(reference, current, region, old, {predicted, recovery_radius(gap), 22}, candidates, stop);
+}
+
+Rect recovery_area(const TrackRegion& region, Rect roi, int dx, int dy, std::int64_t gap) {
+    const auto predicted = translated(track_bounds(region.regions), {dx, dy});
+    // Include space for the candidate footprint and for detector windows near its edges.
+    const int margin = recovery_radius(gap) +
+        std::max(predicted.right - predicted.left, predicted.bottom - predicted.top) / 2 + 32;
+    return intersect({predicted.left - margin, predicted.top - margin,
+                      predicted.right + margin, predicted.bottom + margin}, roi);
 }
 
 }
