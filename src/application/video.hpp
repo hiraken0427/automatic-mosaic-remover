@@ -76,8 +76,10 @@ struct VideoIndex {
     VideoInfo info;
     std::int64_t frames;
     std::shared_ptr<const SeekIndex> seek{};
+    std::shared_ptr<const std::vector<FrameTiming>> timing{};
 };
 
+using ScannedFrames = std::vector<std::vector<Candidate>>;
 using Progress = std::function<void(std::int64_t)>;
 VideoIndex index_video(const Media& media, const std::filesystem::path& source,
                        std::stop_token stop, const Progress& progress);
@@ -151,7 +153,7 @@ Track track_video(const Media& media, const std::filesystem::path& source,
 class TemporalRestorer {
 public:
     TemporalRestorer(const Media& media, const std::filesystem::path& source,
-                     const VideoIndex& index, const Track& track);
+                     const VideoIndex& index, const Track& track, const ScannedFrames* scanned = nullptr);
     DirectEvidence evidence(const Frame& target, const Edit& edit, std::stop_token stop);
 
 private:
@@ -165,12 +167,19 @@ private:
     IndexedReader reader_;
     VideoIndex index_;
     const Track& track_;
+    const ScannedFrames* scanned_;
     std::map<std::int64_t, CachedFrame> cache_;
 };
 
 void restore_frame(Frame& frame, const Edit& edit, const Track* track,
                    int iterations, std::stop_token stop, TemporalRestorer* temporal = nullptr,
                    std::vector<Rect>* observed = nullptr);
+
+void restore_edit_frame(Frame& frame, const Edit& edit, int iterations, std::stop_token stop,
+                        TemporalRestorer* temporal, std::vector<Rect>* observed);
+void write_video(const Media& media, const std::filesystem::path& source, const VideoIndex& index,
+                 const ExportOptions& options, std::stop_token stop, const Progress& progress,
+                 const std::function<void(Frame&)>& process);
 
 void export_video(const Media& media, const std::filesystem::path& source,
                   const VideoIndex& index, const Edit& edit, const ExportOptions& options,

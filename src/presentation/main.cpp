@@ -4,7 +4,9 @@
 #include <backends/imgui_impl_sdl2.h>
 #include <backends/imgui_impl_sdlrenderer2.h>
 
+#include "application/session.hpp"
 #include "infrastructure/ffmpeg_media.hpp"
+#include "presentation/time_glyphs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +44,15 @@ struct GUIContext {
         ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr;
         ImGui::StyleColorsDark();
+        auto& atlas = *ImGui::GetIO().Fonts;
+        atlas.AddFontDefault();
+        static constexpr ImWchar ranges[]{0x30d5, 0x30d5, 0x30e0, 0x30e0, 0x30ec, 0x30ec,
+                                          0x30fc, 0x30fc, 0x5206, 0x5206, 0x79d2, 0x79d2, 0};
+        ImFontConfig font;
+        font.MergeMode = true;
+        font.FontDataOwnedByAtlas = false;
+        font.GlyphOffset.y = 1;
+        atlas.AddFontFromMemoryTTF(mosaic_time_glyphs, sizeof mosaic_time_glyphs, 13.0F, &font, ranges);
     }
     ~GUIContext() { ImGui::DestroyContext(); }
 };
@@ -76,7 +87,7 @@ fs::path path_from_input(const char* value) {
     return fs::path(std::u8string(utf8));
 }
 
-enum class Job { open, original, detect, track, restored, export_video };
+enum class Job { open, original, detect, scan, track, restored, export_video };
 
 struct Result {
     std::optional<VideoIndex> index;
@@ -85,7 +96,25 @@ struct Result {
     std::vector<Candidate> candidates{};
     std::shared_ptr<const Track> track{};
     std::vector<Rect> observed{};
+    std::vector<Rect> edited{};
+    std::optional<ScannedFrames> scanned{};
 };
+
+struct PendingExport {
+    ExportOptions options;
+    std::shared_ptr<const ExportPlan> plan;
+    std::vector<std::string> times;
+};
+
+constexpr ImU32 orange = IM_COL32(255, 155, 49, 125);
+constexpr ImU32 green = IM_COL32(59, 213, 97, 155);
+constexpr ImU32 pink = IM_COL32(255, 91, 184, 155);
+
+ImVec4 color(ImU32 value) {
+    auto rgba = ImGui::ColorConvertU32ToFloat4(value);
+    rgba.w = 1;
+    return rgba;
+}
 
 const char* track_reason(TrackReason reason) {
     switch (reason) {
@@ -110,6 +139,8 @@ public:
     explicit Editor(SDL_Renderer* renderer) : renderer_(renderer) {}
 
     void open(const fs::path& source) {
+        if (busy() || pending_export_)
+            return;
         start(Job::open, [this, source](std::stop_token stop) {
             auto index = index_video(media_, source, stop, [this](auto count) { progress_ = count; });
             preview_ = Preview{};
@@ -141,13 +172,17 @@ public:
             controls();
         ImGui::EndDisabled();
         if (running) {
-            ImGui::SameLine();
             if (ImGui::Button("Cancel"))
                 worker_.request_stop();
+            ImGui::SameLine();
         }
 
         if (running && job_ == Job::export_video)
             ImGui::ProgressBar(static_cast<float>(progress_.load()) / index_->frames);
+        else if (running && job_ == Job::scan)
+            ImGui::ProgressBar(static_cast<float>(progress_.load()) / index_->frames, {-1, 0},
+                ("Scanning " + std::to_string(progress_.load()) + " / " +
+                 std::to_string(index_->frames)).c_str());
         else if (running && job_ == Job::track) {
             ImGui::TextUnformatted("Tracking selected range...");
             ImGui::ProgressBar(static_cast<float>(progress_.load()) / (last_ - first_ + 1));
@@ -187,13 +222,14 @@ private:
         status_.clear();
         job_ = job;
         progress_ = 0;
+        drag_.reset();
         running_ = true;
         try {
             worker_ = std::jthread([this, work = std::move(work)](std::stop_token stop) {
                 result_ = {};
                 try {
                     result_ = work(stop);
-                    if (job_ != Job::export_video)
+                    if (job_ != Job::export_video && job_ != Job::scan)
                         check_cancelled(stop);
                 } catch (const std::exception& error) {
                     result_ = {{}, {}, error.what()};
@@ -221,14 +257,15 @@ private:
                 if (job_ == Job::restored) {
                     restored_ = std::move(texture);
                     observed_ = std::move(result_.observed);
+                    edited_ = std::move(result_.edited);
                     show_restored_ = true;
                 } else {
                     original_ = std::move(texture);
                     clear_preview();
-                    candidates_.clear();
                     shown_ = result_.frame->ordinal + 1;
                     requested_ = shown_;
                     shown_pts_ = result_.frame->pts;
+                    show_scan_proposals();
                 }
             }
             if (result_.index) {
@@ -240,14 +277,35 @@ private:
                 copy_audio_ = index_->info.has_audio;
                 accepted_.reset();
                 track_.reset();
+                session_ = {};
+                active_item_ = 0;
+                show_scan_proposals();
             }
             if (job_ == Job::detect) {
                 candidates_ = std::move(result_.candidates);
                 selected_candidate_ = 0;
+                scan_proposals_ = false;
                 if (candidates_.empty())
                     status_ = "No mosaic candidate found in this region.";
             }
+            if (result_.scanned) {
+                const auto completed = result_.scanned->size();
+                session_.publish(std::move(*result_.scanned));
+                show_scan_proposals();
+                status_ = completed == static_cast<std::uint64_t>(index_->frames) ? "Scan complete." :
+                    "Scan stopped after " + std::to_string(completed) + " frames. Examined frames are available.";
+            }
             if (result_.track) {
+                MosaicFrames confirmed;
+                const auto& existing = session_.items().at(active_item_).frames;
+                for (const auto& [ordinal, entry] : *result_.track)
+                    if (entry.status == TrackStatus::confirmed && entry.region && !existing.contains(ordinal) &&
+                        std::ranges::any_of(entry.region->regions, [this](Rect rect) {
+                            return !intersect(rect, roi_).empty();
+                        }))
+                        confirmed.emplace(ordinal, *entry.region);
+                if (!confirmed.empty())
+                    session_.approve(std::move(confirmed), roi_, *index_, active_item_);
                 set_track(std::move(result_.track));
             }
             if (job_ == Job::export_video)
@@ -319,26 +377,32 @@ private:
 
         detection_controls();
 
-        const bool can_preview = !track_ || (track_->contains(shown_ - 1) &&
-            track_->at(shown_ - 1).status == TrackStatus::confirmed);
-        ImGui::BeginDisabled(!can_preview);
         if (ImGui::Button("Preview restoration"))
             request([this] {
-                const auto plan = edit();
+                auto plan = std::make_shared<const ExportPlan>(session_.plan(*index_, shown_ - 1));
+                std::optional<Edit> manual;
+                if (plan->edits.empty()) {
+                    if (active_item_)
+                        throw std::invalid_argument("There are no approved or saved masks on this frame.");
+                    manual = edit();
+                    if (shown_ < first_ || shown_ > last_)
+                        throw std::invalid_argument("Include this frame in the selected range.");
+                }
                 start(Job::restored, [this, source = source_, index = *index_, ordinal = shown_ - 1,
-                                      plan, track = track_](std::stop_token stop) {
+                                      plan, manual](std::stop_token stop) {
                     auto frame = preview_.frame(media_, source, ordinal, stop);
-                    std::optional<TemporalRestorer> temporal;
-                    if (track)
-                        temporal.emplace(media_, source, index, *track);
                     Result result;
-                    restore_frame(frame, plan, track.get(), 60, stop, temporal ? &*temporal : nullptr,
-                                  &result.observed);
+                    if (manual) {
+                        restore_frame(frame, *manual, nullptr, 60, stop);
+                        result.edited.push_back(manual->roi);
+                    } else {
+                        TemporalRestorer temporal(media_, source, index, plan->blockers, plan->scanned.get());
+                        restore_plan_frame(frame, *plan, 60, stop, temporal, &result.edited, &result.observed);
+                    }
                     result.frame = std::move(frame);
                     return result;
                 });
             });
-        ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!restored_);
         ImGui::Checkbox("Show restored", &show_restored_);
@@ -354,40 +418,175 @@ private:
         ImGui::InputTextWithHint("##output", "Output video path", output_.data(), output_.size());
         ImGui::SameLine();
         if (ImGui::Button("Export", {81, 0}))
-            request([this] {
-                const auto plan = edit();
-                const auto destination = path_from_input(output_.data());
-                if (destination.empty())
-                    throw std::invalid_argument("Enter an output video path.");
-                ExportOptions options{destination, lossless_ ? Profile::lossless : Profile::mp4,
-                                      copy_audio_, false};
-                if (fs::exists(destination)) {
-                    overwrite_ = options;
-                    overwrite_edit_ = plan;
-                    ImGui::OpenPopup("Replace output?");
-                } else
-                    save(plan, options);
-            });
+            request([this] { prepare_export(); });
         ImGui::Checkbox("Lossless FFV1 (MKV)", &lossless_);
         ImGui::SameLine();
         ImGui::BeginDisabled(!index_->info.has_audio);
         ImGui::Checkbox("Copy audio", &copy_audio_);
         ImGui::EndDisabled();
-        if (ImGui::BeginPopupModal("Replace output?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextUnformatted("An output file already exists. Replace it?");
-            if (ImGui::Button("Replace")) {
-                overwrite_.overwrite = true;
-                request([this] { save(overwrite_edit_, overwrite_); });
-                ImGui::CloseCurrentPopup();
+        export_confirmation();
+    }
+
+    void prepare_export() {
+        const auto destination = path_from_input(output_.data());
+        auto plan = std::make_shared<const ExportPlan>(session_.plan(*index_));
+        if (!plan->intervals.empty() && destination.empty())
+            throw std::invalid_argument("Enter an output video path.");
+        PendingExport pending{{destination, lossless_ ? Profile::lossless : Profile::mp4,
+                              copy_audio_, !destination.empty() && fs::exists(destination)}, plan, {}};
+        pending.times.reserve(plan->intervals.size());
+        for (const auto& interval : plan->intervals)
+            pending.times.push_back(frame_time(*index_, interval.first) + "  -  " + frame_time(*index_, interval.last));
+        pending_export_ = std::move(pending);
+        ImGui::OpenPopup("Confirm export");
+    }
+
+    void export_confirmation() {
+        const auto display = ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowSizeConstraints({535, 0}, {display.x - 22, display.y - 22});
+        if (!ImGui::BeginPopupModal("Confirm export", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+            return;
+        const auto& pending = *pending_export_;
+        const auto& rows = pending.plan->intervals;
+        if (rows.empty()) {
+            ImGui::TextWrapped("No restoration targets. Approve a candidate or the selected ROI.");
+        } else {
+            const auto destination = pending.options.destination.u8string();
+            ImGui::TextWrapped("Output file  %s", reinterpret_cast<const char*>(destination.c_str()));
+            if (pending.options.overwrite)
+                ImGui::TextColored(color(orange), "This will replace the existing output file.");
+            ImGui::TextUnformatted("The following intervals will be restored:");
+            const auto lines = std::min<std::size_t>(rows.size() + 1, 18);
+            const float height = std::min(lines * ImGui::GetTextLineHeightWithSpacing() + 2.0F, display.y * 0.42F);
+            constexpr auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                                   ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
+            if (ImGui::BeginTable("##intervals", 3, flags, {0, height})) {
+                ImGui::TableSetupColumn("Mosaic");
+                ImGui::TableSetupColumn("Display time");
+                ImGui::TableSetupColumn("Video frames", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableHeadersRow();
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(rows.size()));
+                while (clipper.Step())
+                    for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                        const auto& row = rows[i];
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextColored(color(row.saved ? pink : green), "#%llu %s",
+                                           static_cast<unsigned long long>(row.id), row.saved ? "Saved" : "Approved");
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(pending.times[i].c_str());
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%lld - %lld", static_cast<long long>(row.first + 1),
+                                   static_cast<long long>(row.last + 1));
+                    }
+                ImGui::EndTable();
             }
-            ImGui::SameLine();
-            if (ImGui::Button("Keep existing"))
-                ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
         }
+        ImGui::BeginDisabled(rows.empty());
+        const bool confirmed = ImGui::Button(pending.options.overwrite ? "Replace and export" : "Confirm and export");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (confirmed || ImGui::Button("Cancel")) {
+            if (confirmed)
+                request([this] { save(pending_export_->plan, pending_export_->options); });
+            ImGui::CloseCurrentPopup();
+            pending_export_.reset();
+        }
+        ImGui::EndPopup();
+    }
+
+    Rect whole_frame() const {
+        return {0, 0, index_->info.width, index_->info.height};
+    }
+
+    void show_scan_proposals() {
+        const auto* proposals = session_.proposals(shown_ - 1);
+        scan_proposals_ = proposals != nullptr;
+        candidates_ = proposals ? *proposals : std::vector<Candidate>{};
+        selected_candidate_ = 0;
+    }
+
+    void jump_to_detection(int direction) {
+        for (auto frame = shown_ - 1 + direction; const auto* proposals = session_.proposals(frame);
+             frame += direction) {
+            if (!proposals->empty()) {
+                requested_ = frame + 1;
+                load_frame();
+                return;
+            }
+        }
+        status_ = "No more detections in that direction within the examined frames.";
+    }
+
+    void select_item(MosaicId id) {
+        if (active_item_ != id)
+            track_.reset();
+        active_item_ = id;
+        accepted_.reset();
+        if (!id)
+            return;
+        const auto& frames = session_.items().at(id).frames;
+        auto anchor = frames.find(shown_ - 1);
+        if (anchor == frames.end())
+            anchor = frames.begin();
+        accepted_ = FrameMask{anchor->first, anchor->second.regions};
+        grid_ = anchor->second.grid;
+    }
+
+    MosaicId approved_candidate(std::int64_t ordinal, const TrackRegion& region) const {
+        const auto grid = region.grid;
+        for (const auto& [id, item] : session_.items()) {
+            const auto frame = item.frames.find(ordinal);
+            if (frame == item.frames.end() || frame->second.regions != region.regions)
+                continue;
+            const auto saved = frame->second.grid;
+            if (grid.width == saved.width && grid.height == saved.height &&
+                grid.phase_x == saved.phase_x && grid.phase_y == saved.phase_y)
+                return id;
+        }
+        return 0;
+    }
+
+    void approve_candidate(bool span, MosaicId existing = 0) {
+        const auto& candidate = candidates_.at(selected_candidate_);
+        const auto ordinal = shown_ - 1;
+        if (!scan_proposals_ && (shown_ < first_ || shown_ > last_))
+            throw std::invalid_argument("Include this frame in the selected range.");
+        const TrackRegion seed{candidate.grid, candidate.regions};
+        const auto covered = approved_candidate(ordinal, seed);
+        if (!existing)
+            existing = covered;
+        auto frames = span ? session_.matching_span(ordinal, candidate) : MosaicFrames{{ordinal, seed}};
+        std::erase_if(frames, [&](const auto& entry) {
+            return approved_candidate(entry.first, entry.second) ||
+                   (existing && session_.items().at(existing).frames.contains(entry.first));
+        });
+        if (frames.empty()) {
+            select_item(existing);
+            status_ = "The selected proposal is already approved.";
+            return;
+        }
+        const auto count = frames.size();
+        select_item(session_.approve(std::move(frames), scan_proposals_ ? whole_frame() : roi_, *index_, existing));
+        clear_preview();
+        status_ = "Added " + std::to_string(count) + (count == 1 ? " frame to mosaic #" : " frames to mosaic #") +
+                  std::to_string(active_item_) + ".";
     }
 
     void detection_controls() {
+        if (ImGui::Button("Scan all frames"))
+            request([this] {
+                start(Job::scan, [this, source = source_, index = *index_](std::stop_token stop) {
+                    Result result;
+                    result.scanned = scan_video(media_, source, index, stop, [this](auto count) { progress_ = count; });
+                    return result;
+                });
+                clear_preview();
+            });
+        ImGui::SetItemTooltip("Inspect every frame across the full image.");
+        ImGui::SameLine();
         if (ImGui::Button("Detect mosaic"))
             request([this] {
                 start(Job::detect, [this, source = source_, ordinal = shown_ - 1,
@@ -396,17 +595,28 @@ private:
                     result.candidates = preview_.candidates(media_, source, ordinal, roi, stop);
                     return result;
                 });
-                candidates_.clear();
-                show_restored_ = false;
+                clear_preview();
             });
+        ImGui::SameLine();
+        if (ImGui::Button("Approve ROI"))
+            request([this] {
+                if (first_ < 1 || last_ > index_->frames)
+                    throw std::invalid_argument("Select frames within the video.");
+                const Edit manual{first_ - 1, last_, roi_, grid_};
+                validate(manual, {index_->info.width, index_->info.height, 0, {}});
+                MosaicFrames frames;
+                for (auto frame = manual.first; frame < manual.end; ++frame)
+                    frames.emplace(frame, TrackRegion{grid_, {roi_}});
+                select_item(session_.approve(std::move(frames), roi_, *index_));
+                clear_preview();
+                status_ = "Approved the selected ROI across the selected frame range.";
+            });
+        ImGui::SetItemTooltip("Apply the current grid to the selected ROI over the selected frame range.");
         if (accepted_) {
-            ImGui::SameLine();
-            ImGui::Text("Accepted frame %lld", static_cast<long long>(accepted_->ordinal + 1));
             ImGui::SameLine();
             if (ImGui::Button("Track range"))
                 request([this] {
                     const auto plan = edit();
-                    candidates_.clear();
                     start(Job::track, [this, source = source_, index = *index_, plan](std::stop_token stop) {
                         Result result;
                         result.track = std::make_shared<Track>(track_video(media_, source, index, plan, stop,
@@ -414,18 +624,35 @@ private:
                         return result;
                     });
                 });
-            ImGui::SameLine();
-            if (ImGui::Button("Use manual ROI")) {
-                accepted_.reset();
-                track_.reset();
-                clear_preview();
-            }
         }
+
+        if (session_.examined()) {
+            if (ImGui::Button("Previous detection"))
+                request([this] { jump_to_detection(-1); });
+            ImGui::SameLine();
+            if (ImGui::Button("Next detection"))
+                request([this] { jump_to_detection(1); });
+            ImGui::SameLine();
+            if (!scan_proposals_) {
+                if (ImGui::Button("Show scan proposals")) {
+                    show_scan_proposals();
+                    show_restored_ = false;
+                }
+                ImGui::SameLine();
+            }
+            const auto* scanned = session_.proposals(shown_ - 1);
+            ImGui::Text("%zu/%lld examined | %s", session_.examined(), static_cast<long long>(index_->frames),
+                        !scanned ? "Unexamined frame" : scanned->empty() ? "No proposal" : "Proposals on this frame");
+        }
+
+        if (!candidates_.empty())
+            candidate_controls();
+        item_controls();
         if (track_)
             track_controls();
-        if (candidates_.empty())
-            return;
+    }
 
+    void candidate_controls() {
         std::array<char, 100> label{};
         const auto candidate_label = [&](std::size_t i) {
             const auto& candidate = candidates_[i];
@@ -434,7 +661,7 @@ private:
                           i + 1, grid.width, grid.height, grid.phase_x, grid.phase_y, candidate.evidence);
             return label.data();
         };
-        ImGui::SetNextItemWidth(335);
+        ImGui::SetNextItemWidth(300);
         if (ImGui::BeginCombo("##candidate", candidate_label(selected_candidate_))) {
             for (std::size_t i = 0; i < candidates_.size(); ++i)
                 if (ImGui::Selectable(candidate_label(i), i == selected_candidate_))
@@ -442,24 +669,71 @@ private:
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Use candidate")) {
-            request([this] {
-                if (shown_ < first_ || shown_ > last_)
-                    throw std::invalid_argument("Include this frame in the selected range.");
-                auto& candidate = candidates_[selected_candidate_];
-                grid_ = candidate.grid;
-                accepted_ = FrameMask{shown_ - 1, std::move(candidate.regions)};
-                track_.reset();
-                candidates_.clear();
-                clear_preview();
-                status_.clear();
-            });
+        if (ImGui::Button("Approve"))
+            request([this] { approve_candidate(false); });
+        if (scan_proposals_) {
+            ImGui::SameLine();
+            if (ImGui::Button("Approve matching span"))
+                request([this] { approve_candidate(true); });
+            ImGui::SetItemTooltip("Approve unique nearby matches with the same grid up to a gap or ambiguity.");
+        }
+        if (active_item_ && !session_.items().at(active_item_).frames.contains(shown_ - 1)) {
+            ImGui::SameLine();
+            if (ImGui::Button("Add to selected"))
+                request([this] { approve_candidate(false, active_item_); });
+        }
+        if (!scan_proposals_) {
+            ImGui::SameLine();
+            if (ImGui::Button("Dismiss candidate")) {
+                candidates_.erase(candidates_.begin() + selected_candidate_);
+                if (selected_candidate_ && selected_candidate_ >= candidates_.size())
+                    --selected_candidate_;
+            }
+        }
+    }
+
+    void item_controls() {
+        if (session_.items().empty())
+            return;
+        const auto item_label = [](MosaicId id, const MosaicItem& item) {
+            return "#" + std::to_string(id) + (item.saved ? " Saved" : " Approved") +
+                   " (" + std::to_string(item.frames.size()) + " frames)";
+        };
+        const auto& items = session_.items();
+        const auto label = active_item_ ? item_label(active_item_, items.at(active_item_)) : "Select mosaic";
+        ImGui::SetNextItemWidth(190);
+        if (ImGui::BeginCombo("##mosaics", label.c_str())) {
+            if (ImGui::Selectable("Use manual ROI", active_item_ == 0))
+                select_item(0);
+            for (const auto& [id, item] : items) {
+                ImGui::PushStyleColor(ImGuiCol_Text, color(item.saved ? pink : green));
+                const bool chosen = ImGui::Selectable(item_label(id, item).c_str(), id == active_item_);
+                ImGui::PopStyleColor();
+                if (chosen)
+                    select_item(id);
+            }
+            ImGui::EndCombo();
+        }
+        if (!active_item_)
+            return;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(items.at(active_item_).saved);
+        if (ImGui::Button("Save mosaic")) {
+            session_.save(active_item_);
+            status_ = "Saved this mosaic for the current video session.";
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Go to first mask")) {
+            requested_ = items.at(active_item_).frames.begin()->first + 1;
+            request([this] { load_frame(); });
         }
         ImGui::SameLine();
-        if (ImGui::Button("Dismiss candidate") && !candidates_.empty()) {
-            candidates_.erase(candidates_.begin() + selected_candidate_);
-            if (selected_candidate_ && selected_candidate_ >= candidates_.size())
-                --selected_candidate_;
+        if (ImGui::Button("Remove mosaic")) {
+            session_.remove(active_item_);
+            select_item(0);
+            clear_preview();
+            status_ = "Removed this mosaic from the session.";
         }
     }
 
@@ -508,8 +782,8 @@ private:
             }
             ImGui::EndCombo();
         }
-        if (candidates_.empty() && frame != track_->end() && frame->second.status == TrackStatus::review &&
-            frame->second.region) {
+        if (frame != track_->end() && frame->second.status == TrackStatus::review && frame->second.region &&
+            !session_.items().at(active_item_).frames.contains(shown_ - 1)) {
             ImGui::SameLine();
             if (ImGui::Button("Confirm tracked candidate")) {
                 request([this] {
@@ -518,17 +792,17 @@ private:
                     entry.status = TrackStatus::confirmed;
                     entry.reason = TrackReason::none;
                     entry.source = TrackSource::manual;
+                    session_.approve({{shown_ - 1, *entry.region}}, roi_, *index_, active_item_);
                     set_track(std::move(updated));
                 });
             }
         }
     }
 
-    void save(Edit plan, ExportOptions options) {
-        start(Job::export_video, [this, plan, options = std::move(options),
-                                  source = source_, index = *index_, track = track_](std::stop_token stop) {
-            export_video(media_, source, index, plan, options, stop,
-                         [this](auto count) { progress_ = count; }, track.get());
+    void save(std::shared_ptr<const ExportPlan> plan, ExportOptions options) {
+        start(Job::export_video, [this, plan = std::move(plan), options = std::move(options),
+                                  source = source_, index = *index_](std::stop_token stop) {
+            export_session(media_, source, index, *plan, options, stop, [this](auto count) { progress_ = count; });
             return Result{};
         });
     }
@@ -538,13 +812,15 @@ private:
             return;
         roi_ = roi;
         track_.reset();
-        candidates_.clear();
+        if (!scan_proposals_)
+            show_scan_proposals();
         clear_preview();
     }
 
     void clear_preview() {
         restored_.reset();
         observed_.clear();
+        edited_.clear();
         show_restored_ = false;
     }
 
@@ -589,7 +865,7 @@ private:
                                           {std::max(a.x, b.x), std::max(a.y, b.y)}}};
         };
         const auto fill = [&](Rect region, ImU32 color) {
-            region = intersect(region, roi_);
+            region = intersect(region, whole_frame());
             if (!region.empty()) {
                 const auto [a, b] = corners(region);
                 draw->AddRectFilled(a, b, color);
@@ -599,26 +875,27 @@ private:
             for (auto region : regions)
                 fill(region, color);
         };
-        constexpr ImU32 amber = IM_COL32(255, 177, 62, 105);
-        constexpr ImU32 teal = IM_COL32(60, 220, 190, 90);
         if (!show_restored_) {
-            if (!candidates_.empty())
-                fill_mask(candidates_[selected_candidate_].regions, amber);
-            else if (track_) {
-                if (const auto frame = track_->find(shown_ - 1); frame != track_->end() && frame->second.region)
-                    fill_mask(frame->second.region->regions, frame->second.status == TrackStatus::confirmed ? teal : amber);
-            } else if (accepted_ && accepted_->ordinal == shown_ - 1)
-                fill_mask(accepted_->regions, teal);
-        } else if (show_evidence_) {
+            for (std::size_t i = 0; i < candidates_.size(); ++i)
+                fill_mask(candidates_[i].regions, i == selected_candidate_ ? orange : IM_COL32(255, 155, 49, 70));
             if (track_) {
-                if (const auto frame = track_->find(shown_ - 1); frame != track_->end() &&
-                    frame->second.status == TrackStatus::confirmed && frame->second.region)
-                    fill_mask(frame->second.region->regions, amber);
-            } else if (accepted_ && accepted_->ordinal == shown_ - 1) {
-                fill_mask(accepted_->regions, amber);
-            } else if (!accepted_ && first_ <= shown_ && shown_ <= last_) {
-                fill(roi_, amber);
+                const auto frame = track_->find(shown_ - 1);
+                if (frame != track_->end() && frame->second.status == TrackStatus::review && frame->second.region)
+                    fill_mask(frame->second.region->regions, orange);
             }
+            for (const bool saved : {false, true})
+                for (const auto& [id, item] : session_.items()) {
+                    const auto mask = item.frames.find(shown_ - 1);
+                    if (item.saved != saved || mask == item.frames.end())
+                        continue;
+                    fill_mask(mask->second.regions, saved ? pink : green);
+                    if (id == active_item_) {
+                        const auto [a, b] = corners(track_bounds(mask->second.regions));
+                        draw->AddRect(a, b, (saved ? pink : green) | IM_COL32_A_MASK);
+                    }
+                }
+        } else if (show_evidence_) {
+            fill_mask(edited_, IM_COL32(255, 177, 62, 105));
             fill_mask(observed_, IM_COL32(30, 240, 210, 190));
         }
         const auto clipped = intersect(roi_, {0, 0, info.width, info.height});
@@ -642,18 +919,20 @@ private:
     std::int64_t first_ = 1, last_ = 1, shown_ = 1, requested_ = 1, shown_pts_ = 0;
     Rect roi_{};
     Grid grid_{8, 8, 0, 0};
+    MosaicSession session_;
+    MosaicId active_item_ = 0;
     std::optional<FrameMask> accepted_;
     std::shared_ptr<const Track> track_;
     std::size_t confirmed_count_ = 0;
     std::vector<std::pair<std::int64_t, std::int64_t>> confirmed_spans_;
     std::vector<Candidate> candidates_;
     std::size_t selected_candidate_ = 0;
+    bool scan_proposals_ = false;
     Texture original_{nullptr, SDL_DestroyTexture}, restored_{nullptr, SDL_DestroyTexture};
-    std::vector<Rect> observed_;
+    std::vector<Rect> observed_, edited_;
     bool show_restored_ = false, show_evidence_ = false, lossless_ = false, copy_audio_ = false;
     std::optional<std::array<int, 2>> drag_;
-    Edit overwrite_edit_{};
-    ExportOptions overwrite_{};
+    std::optional<PendingExport> pending_export_;
     std::jthread worker_;
 };
 

@@ -20,19 +20,16 @@ VideoIndex index_video(const Media& media, const std::filesystem::path& source,
     bool native_timeline = true;
     while (auto frame = reader->next(false)) {
         check_cancelled(stop);
-        if (native_timeline && frame->native_timestamp) {
-            seek->timeline.push_back({frame->pts, frame->duration});
-            if (frame->seek_anchor)
-                seek->anchors.push_back(frame->ordinal);
-        } else if (native_timeline) {
-            native_timeline = false;
-            seek.reset();
-        }
+        native_timeline &= frame->native_timestamp;
+        seek->timeline.push_back({frame->pts, frame->duration});
+        if (native_timeline && frame->seek_anchor)
+            seek->anchors.push_back(frame->ordinal);
         progress(++index.frames);
     }
     if (!index.frames)
         throw std::runtime_error("The video has no readable frames.");
-    if (seek && !seek->anchors.empty() && seek->anchors.back() > 0)
+    index.timing = {seek, &seek->timeline};
+    if (native_timeline && !seek->anchors.empty() && seek->anchors.back() > 0)
         index.seek = std::move(seek);
     return index;
 }
@@ -371,8 +368,8 @@ Track track_video(const Media& media, const std::filesystem::path& source,
 }
 
 TemporalRestorer::TemporalRestorer(const Media& media, const std::filesystem::path& source,
-                                   const VideoIndex& index, const Track& track)
-    : reader_(media, source, index), index_(index), track_(track) {}
+                                   const VideoIndex& index, const Track& track, const ScannedFrames* scanned)
+    : reader_(media, source, index), index_(index), track_(track), scanned_(scanned) {}
 
 void TemporalRestorer::screen(CachedFrame& source, const TrackRegion& region, std::stop_token stop) {
     if (source.verified)
@@ -387,6 +384,11 @@ void TemporalRestorer::screen(CachedFrame& source, const TrackRegion& region, st
     const auto verified = expand(bounds, 2 * motion_search_radius + 64);
     for (const auto rect : region.regions)
         source.obscured.push_back(expand(rect, 2));
+    const auto ordinal = static_cast<std::size_t>(source.frame.ordinal);
+    if (scanned_ && ordinal < scanned_->size())
+        for (const auto& candidate : (*scanned_)[ordinal])
+            for (const auto rect : candidate.regions)
+                source.obscured.push_back(expand(rect, 2));
     for (const auto& candidate : detect(raster, verified, stop))
         for (const auto rect : candidate.regions)
             source.obscured.push_back(expand(rect, 2));
@@ -448,12 +450,19 @@ void restore_frame(Frame& frame, const Edit& edit, const Track* track, int itera
 
     const auto& region = *found->second.region;
     const Edit tracked{edit.first, edit.end, edit.roi, region.grid, FrameMask{frame.ordinal, region.regions}};
+    restore_edit_frame(frame, tracked, iterations, stop, temporal, observed);
+}
+
+void restore_edit_frame(Frame& frame, const Edit& edit, int iterations, std::stop_token stop,
+                        TemporalRestorer* temporal, std::vector<Rect>* observed) {
+    if (observed)
+        observed->clear();
     if (!temporal) {
-        restore(frame.raster, frame.ordinal, tracked, iterations, stop);
+        restore(frame.raster, frame.ordinal, edit, iterations, stop);
         return;
     }
-    const auto evidence = temporal->evidence(frame, tracked, stop);
-    restore(frame.raster, frame.ordinal, tracked, iterations, stop, evidence.samples.empty() ? nullptr : &evidence);
+    const auto evidence = temporal->evidence(frame, edit, stop);
+    restore(frame.raster, frame.ordinal, edit, iterations, stop, evidence.samples.empty() ? nullptr : &evidence);
     if (!observed || stop.stop_requested())
         return;
     const auto bounds = evidence.bounds;
@@ -497,21 +506,32 @@ void export_video(const Media& media, const std::filesystem::path& source,
     if (edit.end > index.frames)
         throw std::invalid_argument("The selected range extends past the end of the video.");
 
+    std::optional<TemporalRestorer> temporal;
+    if (track)
+        temporal.emplace(media, source, index, *track);
+    write_video(media, source, index, options, stop, progress, [&](Frame& frame) {
+        restore_frame(frame, edit, track, 200, stop, temporal ? &*temporal : nullptr);
+    });
+}
+
+void write_video(const Media& media, const std::filesystem::path& source, const VideoIndex& index,
+                 const ExportOptions& options, std::stop_token stop, const Progress& progress,
+                 const std::function<void(Frame&)>& process) {
     auto reader = media.open(source);
     auto current = reader->next();
     if (!current)
         throw std::runtime_error("The source video has no readable frames.");
     auto writer = media.create(source, options);
-    std::optional<TemporalRestorer> temporal;
-    if (track)
-        temporal.emplace(media, source, index, *track);
     std::int64_t written = 0;
     while (current) {
         check_cancelled(stop);
+        if (written >= index.frames || current->ordinal != written ||
+            (index.timing && current->pts != index.timing->at(static_cast<std::size_t>(written)).pts))
+            throw std::runtime_error("The source video changed. Reopen the video.");
         auto next = reader->next();
         if (next)
             current->duration = next->pts - current->pts;
-        restore_frame(*current, edit, track, 200, stop, temporal ? &*temporal : nullptr);
+        process(*current);
         check_cancelled(stop);
         writer->write(*current, stop);
         progress(++written);

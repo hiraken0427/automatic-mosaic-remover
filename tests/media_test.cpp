@@ -1,3 +1,4 @@
+#include "application/session.hpp"
 #include "infrastructure/ffmpeg_media.hpp"
 
 #include <cmath>
@@ -111,6 +112,126 @@ void verify_temporal(const mosaic::Media& media, const std::filesystem::path& in
     }
 }
 
+void require(bool valid, const char* message) {
+    if (!valid)
+        throw std::runtime_error(message);
+}
+
+void verify_session(const mosaic::Media& media, const std::filesystem::path& input,
+                    const std::filesystem::path& output, const mosaic::VideoIndex& index) {
+    using namespace mosaic;
+    const Rect image{0, 0, index.info.width, index.info.height};
+    const TrackRegion left{{8, 12, 4, 10}, {{20, 22, 100, 106}}};
+    const TrackRegion right{{10, 8, 4, 6}, {{134, 30, 214, 110}}};
+    const Rect clipped{24, 24, 98, 102};
+
+    std::stop_source stop;
+    auto partial = scan_video(media, input, index, stop.get_token(), [&](auto count) {
+        if (count == 3)
+            stop.request_stop();
+    });
+    MosaicSession session;
+    session.publish(std::move(partial));
+    require(session.examined() == 3 && !session.proposals(3), "A cancelled scan exposed an unexamined frame.");
+    const auto left_id = session.approve({{0, left}, {1, left}, {6, left}}, clipped, index);
+    const auto right_id = session.approve({{1, right}, {4, right}, {5, right}}, image, index);
+    session.save(left_id);
+    auto results = scan_video(media, input, index, {}, [](auto) {});
+    require(results.size() == 8 && results[2].empty() && results[3].empty(),
+            "A full scan did not distinguish examined empty frames.");
+    session.publish(std::move(results));
+    const auto has = [&](int ordinal, const TrackRegion& target) {
+        const auto expected = target.grid;
+        const auto area = target.regions.front();
+        return std::ranges::any_of(*session.proposals(ordinal), [&](const Candidate& candidate) {
+            return candidate.grid.width == expected.width && candidate.grid.height == expected.height &&
+                !intersect(area, track_bounds(candidate.regions)).empty();
+        });
+    };
+    require(has(0, left) && has(1, left) && has(1, right) && has(5, right) && has(6, left),
+            "The scan missed a mosaic on either side of a gap or a second mosaic on the same frame.");
+    session.publish(ScannedFrames(3));
+    require(session.examined() == 8 && session.proposals(0)->empty() && has(6, left),
+            "A partial rescan did not replace only the examined prefix.");
+    require(session.items().size() == 2 && session.items().at(left_id).saved &&
+            session.items().at(left_id).frames.at(0).regions.front() == clipped &&
+            !session.items().at(right_id).saved, "Rescanning changed approved or saved masks.");
+
+    const auto plan = session.plan(index);
+    require(plan.edits.size() == 5 && !plan.edits.contains(2) && !plan.edits.contains(3) &&
+            !plan.edits.contains(7) && plan.edits.at(1).size() == 2,
+            "Export did not retain simultaneous edits or exclude orange proposals and gaps.");
+    require(plan.intervals.size() == 4 &&
+            plan.intervals[0].saved && plan.intervals[0].first == 0 && plan.intervals[0].last == 1 &&
+            !plan.intervals[1].saved && plan.intervals[1].first == 1 && plan.intervals[1].last == 1 &&
+            plan.intervals[2].first == 4 && plan.intervals[2].last == 5 &&
+            plan.intervals[3].saved && plan.intervals[3].first == 6 && plan.intervals[3].last == 6,
+            "Export confirmation merged distinct intervals or lost a returning edit.");
+    session.remove(left_id);
+    require(plan.edits.at(1).size() == 2 && session.plan(index).edits.at(1).size() == 1,
+            "An open export plan changed with the session.");
+    auto overlapping = right;
+    overlapping.grid.phase_x -= overlapping.grid.width;
+    const auto equivalent_id = session.approve({{1, overlapping}}, image, index);
+    require(session.plan(index).edits.at(1).size() == 1, "Equivalent grids were not combined.");
+    session.remove(equivalent_id);
+    overlapping.grid.phase_y++;
+    session.approve({{1, overlapping}}, image, index);
+    require(session.plan(index, 0).edits.empty(), "An unrelated overlap blocked the current preview.");
+    bool conflict = false;
+    try {
+        session.plan(index);
+    } catch (const std::invalid_argument& error) {
+        conflict = std::string_view(error.what()).find("frame 2") != std::string_view::npos;
+    }
+    require(conflict, "An incompatible overlapping grid was allowed in the export.");
+
+    export_session(media, input, index, plan, {output, Profile::lossless, false, false}, {}, [](auto) {});
+    std::cout << "Full scan, cancellation prefix, saved and approved masks, gaps, and simultaneous edits passed.\n";
+}
+
+void verify_long_session() {
+    using namespace mosaic;
+    const Rect image{0, 0, 240, 160};
+    const Candidate a{{8, 12, 0, 0}, {{16, 12, 80, 84}}, 1.0F};
+    const Candidate b{{10, 8, 0, 0}, {{140, 24, 200, 104}}, 1.0F};
+    constexpr int count = 1208;
+    auto timings = std::make_shared<std::vector<FrameTiming>>();
+    ScannedFrames scanned(count);
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        timings->push_back({-129 + 33 * ordinal + ordinal / 3, 33});
+        if (ordinal < 600 || ordinal == 1207)
+            scanned[ordinal].push_back(a);
+        if ((ordinal >= 599 && ordinal < 1200) || ordinal == 1207)
+            scanned[ordinal].push_back(b);
+    }
+    const VideoIndex index{{240, 160, 1, 1000, 1, 0, false}, count, {}, timings};
+    MosaicSession session;
+    session.publish(std::move(scanned));
+    auto first_span = session.matching_span(0, a);
+    require(first_span.size() == 600 && first_span.rbegin()->first == 599,
+            "The first span crossed into a different mosaic.");
+    auto second_span = session.matching_span(600, b);
+    require(second_span.size() == 601 && second_span.begin()->first == 599 && second_span.rbegin()->first == 1199,
+            "The second span crossed an empty frame.");
+    const auto id = session.approve(std::move(first_span), image, index);
+    session.save(id);
+    session.approve(std::move(second_span), image, index);
+    session.approve({{1207, {a.grid, a.regions}}}, image, index, id);
+    const auto plan = session.plan(index);
+    require(plan.intervals.size() == 3 && plan.edits.at(599).size() == 2 &&
+            plan.edits.at(1207).size() == 1 && !plan.edits.contains(1200),
+            "The 1,208-frame plan lost a later or overlapping edit.");
+    require(frame_time(index, 0) == "00分00秒01フレーム" &&
+            frame_time(index, 29) == "00分00秒30フレーム" && frame_time(index, 30) == "00分01秒01フレーム",
+            "Variable frame-rate display labels used an incorrect time origin or second boundary.");
+    const VideoIndex long_video{{240, 160, 2, 25, 1, 0, false}, 3, {},
+        std::make_shared<const std::vector<FrameTiming>>(
+            std::vector<FrameTiming>{{73, 10}, {46961, 2}, {46963, 2}})};
+    require(frame_time(long_video, 2) == "62分31秒02フレーム",
+            "Time labels did not retain total minutes or the frame order within the second.");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -132,6 +253,11 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Duplicate timestamps unexpectedly produced a display index.");
         }
         const auto index = index_video(media, input, {}, [](auto) {});
+        if (mode == "session") {
+            verify_long_session();
+            verify_session(media, input, output, index);
+            return 0;
+        }
         if (mode.starts_with("temporal")) {
             verify_temporal(media, input, output, index, mode);
             return 0;

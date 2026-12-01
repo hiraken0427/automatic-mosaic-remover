@@ -199,6 +199,48 @@ def verify_temporal(binary, tmp):
         assert a == b, "Consecutive frames with identical observations should restore consistently."
 
 
+def session_fixture(tmp):
+    width, height = 240, 136
+    left = (20, 22, 100, 106)
+    right = (134, 30, 214, 110)
+
+    def sample(ordinal, x, y):
+        for present, box, dx, dy in ((ordinal in (0, 1, 6), left, 8, 12),
+                                     (ordinal in (1, 4, 5, 7), right, 10, 8)):
+            a, b, c, d = box
+            if present and a <= x < c and b <= y < d:
+                col, row = (x - a) // dx, (y - b) // dy
+                return 33 + (col * 61 + row * 41 + col * row * 7) % 174
+        return 97
+
+    raw, source = [tmp / f"session.{ext}" for ext in ("rgb", "mkv")]
+    gray = bytes(sample(frame, x, y) for frame in range(8) for y in range(height) for x in range(width))
+    raw.write_bytes(bytes(sample for value in gray for sample in (value,) * 3))
+    ffmpeg("-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{width}x{height}",
+           "-framerate", "25", "-i", str(raw), "-c:v", "ffv1", "-pix_fmt", "bgr0", str(source))
+    return source, width, height
+
+
+def verify_session(binary, tmp):
+    source, width, height = session_fixture(tmp)
+    output = tmp / "session-export.mkv"
+    print(command(binary, str(source), str(output), "lossless", "session").decode().strip())
+    left, right = (24, 24, 98, 102), (134, 30, 214, 110)
+    targets = {0: {left}, 1: {left, right}, 4: {right}, 5: {right}, 6: {left}}
+    original, restored = rgb(source), rgb(output)
+    assert len(original) == len(restored) == width * height * 8 * 3
+    changed = set()
+    for i, (a, b) in enumerate(zip(original, restored)):
+        if a != b:
+            ordinal, pixel = divmod(i // 3, width * height)
+            y, x = divmod(pixel, width)
+            mask = next((box for box in targets.get(ordinal, ()) if box[0] <= x < box[2] and box[1] <= y < box[3]),
+                        None)
+            assert mask, (ordinal, x, y)
+            changed.add((ordinal, mask))
+    assert changed == {(ordinal, box) for ordinal, masks in targets.items() for box in masks}
+
+
 def main(binary, tmp):
     raw = tmp / "fixture.rgb"
     raw.write_bytes(bytes(
@@ -253,6 +295,7 @@ def main(binary, tmp):
     verify_tracking(binary, tmp)
     verify_recovery(binary, tmp)
     verify_temporal(binary, tmp)
+    verify_session(binary, tmp)
     print("Indexed reads, seek fallback, tracking, export, VFR, audio copy, exact mask, and cancellation passed.")
 
 

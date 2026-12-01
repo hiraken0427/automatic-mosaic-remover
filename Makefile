@@ -38,7 +38,7 @@ FFMPEG_LIBS ?= -L"$(DEP_PREFIX)/lib" -lavformat -lavcodec -lavutil -lswscale
 endif
 
 DOMAIN := $(BUILD_DIR)/domain/restoration.o $(BUILD_DIR)/domain/detection.o $(BUILD_DIR)/domain/tracking.o $(BUILD_DIR)/domain/temporal.o
-APPLICATION := $(BUILD_DIR)/application/video.o
+APPLICATION := $(BUILD_DIR)/application/video.o $(BUILD_DIR)/application/session.o
 MEDIA := $(BUILD_DIR)/infrastructure/ffmpeg_media.o
 GUI := $(BUILD_DIR)/presentation/main.o
 IMGUI_NAMES := imgui imgui_draw imgui_tables imgui_widgets backends/imgui_impl_sdl2 backends/imgui_impl_sdlrenderer2
