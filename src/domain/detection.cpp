@@ -223,25 +223,21 @@ Rect grid_cell(Rect scope, Grid grid, Position position) {
 bool supports_band(const GradientSums& sums, Grid grid, Position position,
                    CellEvidence evidence, bool vertical_step) {
     constexpr float floor = 1.25F, ratio = 1.1F;
-    const auto aligned = [&](CellEvidence cell, float minimum, float contrast) {
+    const auto aligned = [&](CellEvidence cell) {
         return vertical_step
-            ? supports_edge(cell.edge_x, cell.inside_x, minimum, contrast)
-            : supports_edge(cell.edge_y, cell.inside_y, minimum, contrast);
+            ? supports_edge(cell.edge_x, cell.inside_x, floor, ratio)
+            : supports_edge(cell.edge_y, cell.inside_y, floor, ratio);
     };
-    if (!smooth_cell(evidence))
-        return false;
-    const bool center = aligned(evidence, floor, ratio);
-    const bool strong_center = aligned(evidence, 3.0F, 2.0F);
-    if (!center && (evidence.inside_x > 3 || evidence.inside_y > 3))
+    if (!smooth_cell(evidence) || !aligned(evidence))
         return false;
 
     const auto [y, x] = position;
     const int dx = vertical_step ? grid.width : 0;
     const int dy = vertical_step ? 0 : grid.height;
-    int support = center;
-    int supported_sides = 0;
+    int contiguous_support = 1;
+    bool support_across_gap = false;
     for (const int direction : {-1, 1}) {
-        int side_support = 0;
+        bool crossed_gap = false;
         for (int offset = 1; offset <= 2; ++offset) {
             const auto cell = grid_cell(sums.scope(), grid,
                                         {y + direction * offset * dy, x + direction * offset * dx});
@@ -250,16 +246,18 @@ bool supports_band(const GradientSums& sums, Grid grid, Position position,
             const auto neighbor = measure_cell(sums, cell, grid);
             if (!smooth_cell(neighbor))
                 break;
-            // An equal-color block can interrupt the seam without interrupting the band.
-            // Cells two steps apart cannot be reporting the same shared edge.
-            if (offset == 2 && strong_center && aligned(neighbor, 3.0F, 2.0F))
-                return true;
-            side_support += aligned(neighbor, floor, ratio);
+            if (!aligned(neighbor)) {
+                crossed_gap = true;
+                continue;
+            }
+            if (crossed_gap)
+                support_across_gap = true;
+            else
+                ++contiguous_support;
         }
-        support += side_support;
-        supported_sides += side_support > 0;
     }
-    return center ? support >= 3 : supported_sides == 2;
+    // Keep three supporting cells and count evidence beyond at most one smooth gap.
+    return contiguous_support + static_cast<int>(support_across_gap) >= 3;
 }
 
 std::set<Position> bridge_short_gaps(const GradientSums& sums, Grid grid,

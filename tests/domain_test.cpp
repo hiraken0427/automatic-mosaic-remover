@@ -83,9 +83,69 @@ void one_direction_tests(bool intermittent) {
             assert(intersect(cell, region) == cell);
             covered += (cell.right - cell.left) * (cell.bottom - cell.top);
         }
-        assert(covered >= 95 * 192 * 144 / 100);
+        // An intermittent band needs evidence on the cell that extends the mask.
+        const int minimum_coverage = intermittent ? 80 : 95;
+        assert(covered >= minimum_coverage * 192 * 144 / 100);
+        if (intermittent)
+            std::cout << "Interrupted band " << (transpose ? "vertical" : "horizontal")
+                      << " selected " << covered << " of " << 192 * 144 << " target pixels.\n";
     }
     std::cout << "One-direction mosaic bands preserve coverage and stay within the target.\n";
+}
+
+void adjacent_pattern_test() {
+    const Rect mosaic{27, 29, 126, 185};
+    const int background_width = 32;
+    const auto frame = make_raster(256, 200, [&](int x, int y) {
+        const int col = (x - mosaic.left) / 11, row = (y - mosaic.top) / 13;
+        if (contains(mosaic, x, y))
+            return 45 + (col * 61 + row * 41 + col * row * 7) % 160;
+        // The stripes to the right are part of the scene background.
+        if (y >= mosaic.top && y < mosaic.bottom && x >= mosaic.right && x < mosaic.right + background_width)
+            return 65 + (row / 4 * 47) % 125 + (x - mosaic.right) / 11;
+        return (x * 87 + y * 59 + x * y * 13) % 255;
+    });
+    const auto candidates = detect(frame, {0, 0, frame.width, frame.height});
+    assert(!candidates.empty());
+    const auto& first = candidates.front();
+    assert(first.grid.width == 11 && first.grid.height == 13);
+    assert(first.grid.phase_x == 5 && first.grid.phase_y == 3);
+    int covered = 0, outside = 0;
+    for (const auto rect : first.regions) {
+        const auto inside = intersect(rect, mosaic);
+        const int overlap = inside.empty() ? 0 : (inside.right - inside.left) * (inside.bottom - inside.top);
+        covered += overlap;
+        outside += (rect.right - rect.left) * (rect.bottom - rect.top) - overlap;
+    }
+    const int target_area = (mosaic.right - mosaic.left) * (mosaic.bottom - mosaic.top);
+    assert(covered == target_area);
+    assert(outside <= target_area / 9);
+    std::cout << "Adjacent pattern selected " << covered << " target pixels and "
+              << outside << " background pixels.\n";
+}
+
+void separated_phase_test() {
+    const Rect left{27, 29, 137, 159}, right{206, 34, 316, 164};
+    const auto frame = make_raster(360, 192, [&](int x, int y) {
+        const auto grid_value = [&](Rect origin) {
+            const int col = (x - origin.left) / 11, row = (y - origin.top) / 13;
+            return 45 + (col * 61 + row * 41 + col * row * 7) % 160;
+        };
+        if (contains(left, x, y))
+            return grid_value(left);
+        if (contains(right, x, y))
+            return grid_value(right);
+        return (x * 87 + y * 59 + x * y * 13) % 255;
+    });
+    const auto candidates = detect(frame, {0, 0, frame.width, frame.height});
+    for (const auto expected : {left, right}) {
+        const auto matches = [&](const Candidate& candidate) {
+            return candidate.grid.width == 11 && candidate.grid.height == 13 &&
+                candidate.grid.phase_x == expected.left % 11 && candidate.grid.phase_y == expected.top % 13 &&
+                std::ranges::all_of(candidate.regions, [&](Rect r) { return intersect(r, expected) == r; });
+        };
+        assert(std::ranges::any_of(candidates, matches));
+    }
 }
 
 void tracking_tests() {
@@ -213,6 +273,8 @@ int main() {
     weak_boundary_tests();
     one_direction_tests(false);
     one_direction_tests(true);
+    adjacent_pattern_test();
+    separated_phase_test();
     tracking_tests();
     constexpr int width = 15, height = 9, stride = width * 3 + 5;
     Raster source{width, height, stride, std::vector<std::uint8_t>(height * stride, 231)};
