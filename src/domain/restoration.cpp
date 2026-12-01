@@ -12,10 +12,6 @@ int phase(int value, int period) {
     return remainder < 0 ? remainder + period : remainder;
 }
 
-std::int64_t cell_start(int pixel, int offset, int period) {
-    return static_cast<std::int64_t>(pixel) - phase(pixel - phase(offset, period), period);
-}
-
 struct Cell {
     int samples = 0;
     int editable = 0;
@@ -34,14 +30,25 @@ struct Sample {
     bool editable = false;
 };
 
-std::size_t byte_index(const Raster& frame, int x, int y, int channel) {
-    return static_cast<std::size_t>(y) * frame.stride + 3ULL * x + channel;
-}
-
 // The combined squared norm is at most eight for differences plus one for block sums.
 constexpr float step = 0.30F;
 constexpr float regularization = 0.025F;
 
+}
+
+std::int64_t cell_start(int pixel, int offset, int period) {
+    return static_cast<std::int64_t>(pixel) - phase(pixel - phase(offset, period), period);
+}
+
+std::size_t byte_index(const Raster& frame, int x, int y, int channel) {
+    return static_cast<std::size_t>(y) * frame.stride + 3ULL * x + channel;
+}
+
+const DirectSample* DirectEvidence::at(int x, int y) const {
+    if (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
+        return nullptr;
+    return &samples[static_cast<std::size_t>(y - bounds.top) * (bounds.right - bounds.left) +
+                    (x - bounds.left)];
 }
 
 void validate(const Edit& edit, const Raster& frame) {
@@ -57,7 +64,7 @@ void validate(const Edit& edit, const Raster& frame) {
 }
 
 void restore(Raster& frame, std::int64_t ordinal, const Edit& edit,
-             int iterations, std::stop_token stop) {
+             int iterations, std::stop_token stop, const DirectEvidence* evidence) {
     validate(edit, frame);
     if (ordinal < edit.first || ordinal >= edit.end || iterations <= 0 || stop.stop_requested())
         return;
@@ -117,9 +124,15 @@ void restore(Raster& frame, std::int64_t ordinal, const Edit& edit,
                 auto& pixel = samples[static_cast<std::size_t>(y - y0) * width + x - x0];
                 pixel = {};
                 pixel.value = frame.pixels[byte_index(frame, x, y, channel)] / 255.0F;
-                pixel.extrapolated = pixel.value;
+                const float original = pixel.value;
                 pixel.editable = x >= left && x < right && y >= top && y < bottom &&
                                  (writable.empty() || writable[mask_index(x, y)]);
+                if (pixel.editable && evidence) {
+                    if (const auto* sample = evidence->at(x, y); sample && sample->confidence > 0) {
+                        pixel.value = sample->rgb[channel] / 255.0F;
+                    }
+                }
+                pixel.extrapolated = pixel.value;
                 pixel.cell = cell_count;
                 if (x >= grid_left && x < grid_right && y >= grid_top && y < grid_bottom) {
                     pixel.cell = static_cast<std::size_t>(((y - grid_top) / grid.height) * columns
@@ -127,7 +140,7 @@ void restore(Raster& frame, std::int64_t ordinal, const Edit& edit,
                     auto& cell = cells[pixel.cell];
                     ++cell.samples;
                     cell.editable += pixel.editable;
-                    cell.observed += pixel.value;
+                    cell.observed += original;
                 }
             }
         }
@@ -172,8 +185,14 @@ void restore(Raster& frame, std::int64_t ordinal, const Edit& edit,
                     const auto& cell = cells[pixel.cell];
                     const float divergence = pixel.horizontal + pixel.vertical
                         - (x ? samples[i - 1].horizontal : 0) - (y ? samples[i - width].vertical : 0);
-                    const float next = std::clamp(pixel.value + step * (divergence - cell.scale * cell.dual),
-                                                  0.0F, 1.0F);
+                    float proposed = pixel.value + step * (divergence - cell.scale * cell.dual);
+                    if (evidence) {
+                        if (const auto* direct = evidence->at(x + x0, y + y0); direct && direct->confidence > 0) {
+                            const float weight = step * 20 * direct->confidence;
+                            proposed = (proposed + weight * (direct->rgb[channel] / 255.0F)) / (1 + weight);
+                        }
+                    }
+                    const float next = std::clamp(proposed, 0.0F, 1.0F);
                     const float change = next - pixel.value;
                     max_change = std::max(max_change, std::abs(change));
                     pixel.extrapolated = next + change;

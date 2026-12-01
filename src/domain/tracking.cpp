@@ -8,7 +8,7 @@ namespace mosaic {
 namespace {
 
 constexpr int radius = 2;
-constexpr int displacement = 24;
+constexpr int displacement = motion_search_radius;
 
 struct Shift {
     int x, y;
@@ -82,15 +82,23 @@ std::optional<Shift> match(const Raster& from, const Raster& to, int x, int y,
     return best;
 }
 
-std::optional<Shift> estimate_motion(const Raster& previous, const Raster& current,
-                                     Rect rect, std::stop_token stop) {
+std::optional<Alignment> estimate_motion(const Raster& previous, const Raster& current,
+                                         Rect rect, std::stop_token stop, const Rect* verified = nullptr,
+                                         std::span<const Rect> obscured = {}) {
     std::vector<Shift> matches;
     const auto examine = [&](int x, int y) {
         const auto shift = match(previous, current, x, y, stop);
         if (!shift)
             return;
+        if (verified) {
+            const int sx = x + shift->x, sy = y + shift->y;
+            const Rect patch{sx - radius, sy - radius, sx + radius + 1, sy + radius + 1};
+            if (intersect(patch, *verified) != patch ||
+                std::ranges::any_of(obscured, [&](Rect mask) { return !intersect(patch, mask).empty(); }))
+                return;
+        }
         const auto reverse = match(current, previous, x + shift->x, y + shift->y, stop);
-        if (reverse && close(*shift, {-reverse->x, -reverse->y}, 1))
+        if (reverse && close(*shift, {-reverse->x, -reverse->y}, verified ? 0 : 1))
             matches.push_back(*shift);
     };
     constexpr int margin = radius + 4;
@@ -106,16 +114,16 @@ std::optional<Shift> estimate_motion(const Raster& previous, const Raster& curre
     std::size_t support = 0;
     for (const auto shift : matches) {
         const auto count = static_cast<std::size_t>(std::ranges::count_if(matches, [&](Shift other) {
-            return close(shift, other, 2);
+            return close(shift, other, verified ? 0 : 2);
         }));
         if (count > support) {
             best = shift;
             support = count;
         }
     }
-    if (support < 2 || support * 2 <= matches.size())
+    if (support < (verified ? 3U : 2U) || support * 2 <= matches.size())
         return {};
-    return best;
+    return Alignment{best.x, best.y, std::min(1.0F, 0.5F + support / 16.0F)};
 }
 
 std::array<int, 16> histogram(const Raster& frame) {
@@ -257,6 +265,53 @@ bool same_track_position(const TrackRegion& a, const TrackRegion& b) {
            area(intersect(left, right)) >= 0.6 * std::min(area(left), area(right));
 }
 
+std::optional<Alignment> align_visible(const Raster& target, const Raster& source, Rect target_bounds,
+                                       Rect verified, std::span<const Rect> obscured, std::stop_token stop) {
+    if (target.width != source.width || target.height != source.height ||
+        target_bounds.empty() || verified.empty() || stop.stop_requested())
+        return {};
+    const auto shift = estimate_motion(target, source, target_bounds, stop, &verified, obscured);
+    if (!shift)
+        return {};
+
+    // Check the proposed integer shift on held-out RGB samples around the mask.
+    // A repeated luma patch should not be enough to transfer hidden pixels.
+    std::array<int, 4> tested{}, matched{};
+    const auto check = [&](int side, int x, int y) {
+        if (x < 0 || y < 0 || x >= target.width || y >= target.height)
+            return;
+        const int sx = x + shift->x, sy = y + shift->y;
+        const Rect pixel{sx, sy, sx + 1, sy + 1};
+        if (intersect(pixel, verified) != pixel ||
+            std::ranges::any_of(obscured, [&](Rect block) { return !intersect(pixel, block).empty(); }))
+            return;
+        const auto a = byte_index(target, x, y), b = byte_index(source, sx, sy);
+        ++tested[side];
+        const bool agrees =
+            std::abs(target.pixels[a] - source.pixels[b]) <= 12 &&
+            std::abs(target.pixels[a + 1] - source.pixels[b + 1]) <= 12 &&
+            std::abs(target.pixels[a + 2] - source.pixels[b + 2]) <= 12;
+        matched[side] += agrees;
+    };
+    for (int i = 1; i <= 12; ++i) {
+        const int x = target_bounds.left + (target_bounds.right - target_bounds.left) * i / 13;
+        const int y = target_bounds.top + (target_bounds.bottom - target_bounds.top) * i / 13;
+        check(0, x, target_bounds.top - 9);
+        check(1, x, target_bounds.bottom + 8);
+        check(2, target_bounds.left - 9, y);
+        check(3, target_bounds.right + 8, y);
+    }
+    int total = 0, agreed = 0, sides = 0;
+    for (std::size_t i = 0; i < tested.size(); ++i) {
+        total += tested[i];
+        agreed += matched[i];
+        sides += tested[i] >= 4 && matched[i] * 4 >= tested[i] * 3;
+    }
+    if (total < 12 || sides < 2 || agreed * 4 < total * 3)
+        return {};
+    return shift;
+}
+
 bool scene_boundary(const Raster& previous, const Raster& current) {
     return previous.width != current.width || previous.height != current.height ||
            scene_change(previous, current);
@@ -273,7 +328,7 @@ TrackMatch track_next(const Raster& previous, const Raster& current, const Track
     const auto motion = estimate_motion(previous, current, old, stop);
     if (stop.stop_requested() || (!motion && scene_boundary(previous, current)))
         return {};
-    const auto predicted = intersect(translated(old, motion.value_or(Shift{})), image);
+    const auto predicted = intersect(translated(old, motion ? Shift{motion->x, motion->y} : Shift{}), image);
     if (predicted.empty())
         return {};
     const int margin = std::clamp(std::max(region.grid.width, region.grid.height), displacement, 64);

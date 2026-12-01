@@ -136,6 +136,69 @@ def verify_recovery(binary, tmp):
     assert changed == {frame for frame in range(count) if visible(frame)}
 
 
+def verify_temporal(binary, tmp):
+    width, height, count = 240, 192, 9
+    target = (80, 56, 144, 120)
+
+    def clean(x, y, c):
+        return (x * 87 + y * 59 + x * y * 13 + 8000 + 11 * c) & 255
+
+    def frame_at(mode, frame):
+        cut = mode == "temporal-cut" and frame >= 6
+        left = 80
+        if mode == "temporal":
+            left = 16 if frame < 4 else 160 if frame > 5 else 80
+        if (mode in {"temporal-occlusion", "temporal-unrelated"} and frame in {2, 6}) or cut:
+            left = 160
+
+        dx, dy = (0, 0)
+        if mode == "temporal":
+            dx, dy = (-3, 2) if frame < 4 else (4, -2) if frame > 5 else (0, 0)
+        data = bytearray()
+        for y in range(height):
+            for x in range(width):
+                for c in range(3):
+                    value = clean(x - dx, y - dy, c)
+                    if cut and not (65 <= x < 159 and 38 <= y < 140):
+                        value = 8
+                    if mode == "temporal-unrelated" and frame in {2, 6}:
+                        value = clean(y + 29, x + 17, c)
+                    if mode == "temporal-occlusion" and frame == 6 and 80 <= x < 144 and 56 <= y < 120:
+                        value ^= 128
+                    data.append(value)
+
+        stride = width * 3
+        for y in range(56, 120, 8):
+            for x in range(left, left + 64, 8):
+                for c in range(3):
+                    indexes = [row * stride + 3 * col + c for row in range(y, y + 8) for col in range(x, x + 8)]
+                    mean = (sum(data[pixel] for pixel in indexes) + 32) // 64
+                    for pixel in indexes:
+                        data[pixel] = mean
+        return data, (left, target[1], left + 64, target[3])
+
+    for mode in ("temporal", "temporal-fixed", "temporal-occlusion", "temporal-unrelated", "temporal-cut"):
+        frames = [frame_at(mode, i) for i in range(count)]
+        raw, source, output = [tmp / f"{mode}.{ext}" for ext in ("rgb", "mkv", "restored.mkv")]
+        raw.write_bytes(b"".join(data for data, _ in frames))
+        ffmpeg("-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{width}x{height}",
+               "-framerate", "25", "-i", str(raw), "-c:v", "ffv1", "-g", "3", "-pix_fmt", "bgr0", str(source))
+        result = command(binary, str(source), str(output), "lossless", mode)
+        if mode != "temporal":
+            continue
+        print(result.decode().strip())
+        restored = rgb(output)
+        assert len(restored) == width * height * count * 3
+        frame_bytes = width * height * 3
+        for ordinal, (data, box) in enumerate(frames):
+            for i, (before, after) in enumerate(zip(data, restored[ordinal * frame_bytes:(ordinal + 1) * frame_bytes])):
+                if before != after:
+                    x, y = (i // 3) % width, i // (width * 3)
+                    assert box[0] <= x < box[2] and box[1] <= y < box[3]
+        a, b = restored[4 * frame_bytes:5 * frame_bytes], restored[5 * frame_bytes:6 * frame_bytes]
+        assert a == b, "Consecutive frames with identical observations should restore consistently."
+
+
 def main(binary, tmp):
     raw = tmp / "fixture.rgb"
     raw.write_bytes(bytes(
@@ -189,6 +252,7 @@ def main(binary, tmp):
     assert not list(tmp.glob(".mosaic-export-*"))
     verify_tracking(binary, tmp)
     verify_recovery(binary, tmp)
+    verify_temporal(binary, tmp)
     print("Indexed reads, seek fallback, tracking, export, VFR, audio copy, exact mask, and cancellation passed.")
 
 

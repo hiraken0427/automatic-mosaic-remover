@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <stop_token>
@@ -43,8 +44,22 @@ struct Edit {
     std::optional<FrameMask> mask = std::nullopt;
 };
 
+struct DirectSample {
+    std::array<std::uint8_t, 3> rgb{};
+    float confidence = 0;
+};
+
+struct DirectEvidence {
+    Rect bounds{};
+    std::vector<DirectSample> samples;
+    const DirectSample* at(int x, int y) const;
+};
+
+std::int64_t cell_start(int pixel, int offset, int period);
+std::size_t byte_index(const Raster& frame, int x, int y, int channel = 0);
+
 void validate(const Edit& edit, const Raster& frame);
 void restore(Raster& frame, std::int64_t ordinal, const Edit& edit,
-             int iterations, std::stop_token stop = {});
+             int iterations, std::stop_token stop = {}, const DirectEvidence* evidence = nullptr);
 
 }

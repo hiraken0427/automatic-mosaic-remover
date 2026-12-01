@@ -84,6 +84,7 @@ struct Result {
     std::string error;
     std::vector<Candidate> candidates{};
     std::shared_ptr<const Track> track{};
+    std::vector<Rect> observed{};
 };
 
 const char* track_reason(TrackReason reason) {
@@ -219,6 +220,7 @@ private:
                 auto texture = upload(renderer_, result_.frame->raster);
                 if (job_ == Job::restored) {
                     restored_ = std::move(texture);
+                    observed_ = std::move(result_.observed);
                     show_restored_ = true;
                 } else {
                     original_ = std::move(texture);
@@ -323,11 +325,17 @@ private:
         if (ImGui::Button("Preview restoration"))
             request([this] {
                 const auto plan = edit();
-                start(Job::restored, [this, source = source_, ordinal = shown_ - 1,
+                start(Job::restored, [this, source = source_, index = *index_, ordinal = shown_ - 1,
                                       plan, track = track_](std::stop_token stop) {
                     auto frame = preview_.frame(media_, source, ordinal, stop);
-                    restore_frame(frame, plan, track.get(), 60, stop);
-                    return Result{{}, std::move(frame), {}};
+                    std::optional<TemporalRestorer> temporal;
+                    if (track)
+                        temporal.emplace(media_, source, index, *track);
+                    Result result;
+                    restore_frame(frame, plan, track.get(), 60, stop, temporal ? &*temporal : nullptr,
+                                  &result.observed);
+                    result.frame = std::move(frame);
+                    return result;
                 });
             });
         ImGui::EndDisabled();
@@ -335,6 +343,12 @@ private:
         ImGui::BeginDisabled(!restored_);
         ImGui::Checkbox("Show restored", &show_restored_);
         ImGui::EndDisabled();
+        if (show_restored_ && restored_) {
+            ImGui::SameLine();
+            ImGui::Checkbox("Show evidence", &show_evidence_);
+            if (show_evidence_)
+                ImGui::TextUnformatted("Teal observed | Amber estimated");
+        }
 
         ImGui::SetNextItemWidth(-100);
         ImGui::InputTextWithHint("##output", "Output video path", output_.data(), output_.size());
@@ -530,6 +544,7 @@ private:
 
     void clear_preview() {
         restored_.reset();
+        observed_.clear();
         show_restored_ = false;
     }
 
@@ -573,24 +588,38 @@ private:
             return std::array<ImVec2, 2>{{{std::min(a.x, b.x), std::min(a.y, b.y)},
                                           {std::max(a.x, b.x), std::max(a.y, b.y)}}};
         };
+        const auto fill = [&](Rect region, ImU32 color) {
+            region = intersect(region, roi_);
+            if (!region.empty()) {
+                const auto [a, b] = corners(region);
+                draw->AddRectFilled(a, b, color);
+            }
+        };
+        const auto fill_mask = [&](const std::vector<Rect>& regions, ImU32 color) {
+            for (auto region : regions)
+                fill(region, color);
+        };
+        constexpr ImU32 amber = IM_COL32(255, 177, 62, 105);
+        constexpr ImU32 teal = IM_COL32(60, 220, 190, 90);
         if (!show_restored_) {
-            const auto fill_mask = [&](const std::vector<Rect>& regions, ImU32 color) {
-                for (auto region : regions) {
-                    region = intersect(region, roi_);
-                    if (!region.empty()) {
-                        const auto [a, b] = corners(region);
-                        draw->AddRectFilled(a, b, color);
-                    }
-                }
-            };
             if (!candidates_.empty())
-                fill_mask(candidates_[selected_candidate_].regions, IM_COL32(255, 177, 62, 105));
+                fill_mask(candidates_[selected_candidate_].regions, amber);
             else if (track_) {
                 if (const auto frame = track_->find(shown_ - 1); frame != track_->end() && frame->second.region)
-                    fill_mask(frame->second.region->regions, frame->second.status == TrackStatus::confirmed
-                        ? IM_COL32(60, 220, 190, 90) : IM_COL32(255, 177, 62, 105));
+                    fill_mask(frame->second.region->regions, frame->second.status == TrackStatus::confirmed ? teal : amber);
             } else if (accepted_ && accepted_->ordinal == shown_ - 1)
-                fill_mask(accepted_->regions, IM_COL32(60, 220, 190, 90));
+                fill_mask(accepted_->regions, teal);
+        } else if (show_evidence_) {
+            if (track_) {
+                if (const auto frame = track_->find(shown_ - 1); frame != track_->end() &&
+                    frame->second.status == TrackStatus::confirmed && frame->second.region)
+                    fill_mask(frame->second.region->regions, amber);
+            } else if (accepted_ && accepted_->ordinal == shown_ - 1) {
+                fill_mask(accepted_->regions, amber);
+            } else if (!accepted_ && first_ <= shown_ && shown_ <= last_) {
+                fill(roi_, amber);
+            }
+            fill_mask(observed_, IM_COL32(30, 240, 210, 190));
         }
         const auto clipped = intersect(roi_, {0, 0, info.width, info.height});
         if (!clipped.empty()) {
@@ -620,7 +649,8 @@ private:
     std::vector<Candidate> candidates_;
     std::size_t selected_candidate_ = 0;
     Texture original_{nullptr, SDL_DestroyTexture}, restored_{nullptr, SDL_DestroyTexture};
-    bool show_restored_ = false, lossless_ = false, copy_audio_ = false;
+    std::vector<Rect> observed_;
+    bool show_restored_ = false, show_evidence_ = false, lossless_ = false, copy_audio_ = false;
     std::optional<std::array<int, 2>> drag_;
     Edit overwrite_edit_{};
     ExportOptions overwrite_{};

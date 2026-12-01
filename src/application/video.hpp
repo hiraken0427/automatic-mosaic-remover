@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/tracking.hpp"
+#include "domain/temporal.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -147,8 +148,29 @@ struct TrackMetrics {
 Track track_video(const Media& media, const std::filesystem::path& source,
                   const VideoIndex& index, const Edit& edit, std::stop_token stop,
                   const Progress& progress, TrackOptions options = {}, TrackMetrics* metrics = nullptr);
+class TemporalRestorer {
+public:
+    TemporalRestorer(const Media& media, const std::filesystem::path& source,
+                     const VideoIndex& index, const Track& track);
+    DirectEvidence evidence(const Frame& target, const Edit& edit, std::stop_token stop);
+
+private:
+    struct CachedFrame {
+        Frame frame;
+        std::optional<Rect> verified{};
+        std::vector<Rect> obscured{};
+    };
+
+    void screen(CachedFrame& source, const TrackRegion& region, std::stop_token stop);
+    IndexedReader reader_;
+    VideoIndex index_;
+    const Track& track_;
+    std::map<std::int64_t, CachedFrame> cache_;
+};
+
 void restore_frame(Frame& frame, const Edit& edit, const Track* track,
-                   int iterations, std::stop_token stop);
+                   int iterations, std::stop_token stop, TemporalRestorer* temporal = nullptr,
+                   std::vector<Rect>* observed = nullptr);
 
 void export_video(const Media& media, const std::filesystem::path& source,
                   const VideoIndex& index, const Edit& edit, const ExportOptions& options,

@@ -1,5 +1,6 @@
 #include "infrastructure/ffmpeg_media.hpp"
 
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -41,6 +42,75 @@ void verify_indexed(const mosaic::Media& media, const std::filesystem::path& inp
         throw std::runtime_error("An inconsistent seek index did not use the sequential fallback.");
 }
 
+int temporal_left(std::string_view mode, int ordinal) {
+    if (mode == "temporal")
+        return ordinal < 4 ? 16 : ordinal > 5 ? 160 : 80;
+    if (mode == "temporal-occlusion" || mode == "temporal-unrelated")
+        return ordinal == 2 || ordinal == 6 ? 160 : 80;
+    if (mode == "temporal-cut")
+        return ordinal >= 6 ? 160 : 80;
+    return 80;
+}
+
+void verify_temporal(const mosaic::Media& media, const std::filesystem::path& input,
+                    const std::filesystem::path& output, const mosaic::VideoIndex& index,
+                    std::string_view mode) {
+    using namespace mosaic;
+    if (index.frames != 9 || index.info.width != 240 || index.info.height != 192)
+        throw std::runtime_error("Unexpected temporal fixture.");
+    Track track;
+    for (int i = 0; i < index.frames; ++i) {
+        const int left = temporal_left(mode, i);
+        track.emplace(i, TrackFrame{TrackStatus::confirmed, TrackReason::none, TrackSource::manual,
+                                    TrackRegion{{8, 8, 0, 0}, {{left, 56, left + 64, 120}}}});
+    }
+    const Edit edit{0, index.frames, {0, 0, index.info.width, index.info.height}, {8, 8, 0, 0}};
+    auto reader = IndexedReader(media, input, index);
+    auto single = reader.read(4, {}), restored = single;
+    restore_frame(single, edit, &track, 200, {});
+    TemporalRestorer temporal(media, input, index, track);
+    std::vector<Rect> observed;
+    restore_frame(restored, edit, &track, 200, {}, &temporal, &observed);
+
+    if (mode == "temporal") {
+        const auto error = [](const Raster& raster) {
+            double mae = 0, mse = 0;
+            constexpr int samples = 64 * 64 * 3;
+            for (int y = 56; y < 120; ++y)
+                for (int x = 80; x < 144; ++x)
+                    for (int channel = 0; channel < 3; ++channel) {
+                        const int truth = (x * 87 + y * 59 + x * y * 13 + 8000 + 11 * channel) & 255;
+                        const int difference = raster.pixels[byte_index(raster, x, y, channel)] - truth;
+                        mae += std::abs(difference);
+                        mse += difference * difference;
+                    }
+            return std::pair{mae / samples, 10 * std::log10(255.0 * 255.0 * samples / std::max(1.0, mse))};
+        };
+        const auto [baseline, baseline_psnr] = error(single.raster);
+        const auto [with_neighbors, psnr] = error(restored.raster);
+        std::size_t coverage = 0;
+        for (const auto area : observed)
+            coverage += static_cast<std::size_t>(area.right - area.left) * (area.bottom - area.top);
+        std::cout << "Temporal masked MAE " << baseline << " -> " << with_neighbors
+                  << ", PSNR " << baseline_psnr << " -> " << psnr << " dB, observed "
+                  << coverage << "/4096 pixels.\n";
+        if (coverage < 3072 || with_neighbors >= 0.35 * baseline || psnr <= baseline_psnr)
+            throw std::runtime_error("Visible references did not improve reconstruction.");
+        auto preview = reader.read(4, {});
+        std::vector<Rect> preview_observed;
+        restore_frame(preview, edit, &track, 60, {}, &temporal, &preview_observed);
+        if (preview_observed != observed)
+            throw std::runtime_error("Preview and export used different evidence.");
+        export_video(media, input, index, edit, {output, Profile::lossless, false, false}, {},
+                     [](auto) {}, &track);
+        IndexedReader exported(media, output, index_video(media, output, {}, [](auto) {}));
+        if (exported.read(4, {}).raster.pixels != restored.raster.pixels)
+            throw std::runtime_error("Export did not use the temporal result.");
+    } else if (!observed.empty() || restored.raster.pixels != single.raster.pixels) {
+        throw std::runtime_error("Unreliable temporal evidence changed the single-frame fallback.");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -62,6 +132,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Duplicate timestamps unexpectedly produced a display index.");
         }
         const auto index = index_video(media, input, {}, [](auto) {});
+        if (mode.starts_with("temporal")) {
+            verify_temporal(media, input, output, index, mode);
+            return 0;
+        }
         if (mode == "indexed") {
             verify_indexed(media, input, index);
             return 0;

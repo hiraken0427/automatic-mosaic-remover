@@ -18,6 +18,15 @@ struct TrackMatch {
 
 Rect track_bounds(std::span<const Rect> regions);
 bool same_track_position(const TrackRegion& a, const TrackRegion& b);
+struct Alignment {
+    int x, y;
+    float confidence;
+};
+
+constexpr int motion_search_radius = 24;
+
+std::optional<Alignment> align_visible(const Raster& target, const Raster& source, Rect target_bounds,
+                                       Rect verified, std::span<const Rect> obscured, std::stop_token stop);
 bool scene_boundary(const Raster& previous, const Raster& current);
 
 TrackMatch track_next(const Raster& previous, const Raster& current, const TrackRegion& region,

@@ -1,5 +1,6 @@
 #include "application/video.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -369,19 +370,123 @@ Track track_video(const Media& media, const std::filesystem::path& source,
     return result;
 }
 
-void restore_frame(Frame& frame, const Edit& edit, const Track* track,
-                   int iterations, std::stop_token stop) {
+TemporalRestorer::TemporalRestorer(const Media& media, const std::filesystem::path& source,
+                                   const VideoIndex& index, const Track& track)
+    : reader_(media, source, index), index_(index), track_(track) {}
+
+void TemporalRestorer::screen(CachedFrame& source, const TrackRegion& region, std::stop_token stop) {
+    if (source.verified)
+        return;
+    const auto& raster = source.frame.raster;
+    const Rect image{0, 0, raster.width, raster.height};
+    const auto expand = [&](Rect rect, int margin) {
+        return intersect({rect.left - margin, rect.top - margin,
+                          rect.right + margin, rect.bottom + margin}, image);
+    };
+    const auto bounds = track_bounds(region.regions);
+    const auto verified = expand(bounds, 2 * motion_search_radius + 64);
+    for (const auto rect : region.regions)
+        source.obscured.push_back(expand(rect, 2));
+    for (const auto& candidate : detect(raster, verified, stop))
+        for (const auto rect : candidate.regions)
+            source.obscured.push_back(expand(rect, 2));
+    check_cancelled(stop);
+    source.verified = verified;
+}
+
+DirectEvidence TemporalRestorer::evidence(const Frame& target, const Edit& edit, std::stop_token stop) {
+    constexpr std::size_t budget = 256 * 1024 * 1024;
+    const auto capacity = budget / std::max<std::size_t>(1, target.raster.pixels.size());
+    if (capacity < 5 || track_.size() < 3)
+        return {};
+    // Reserve the other buffers used by the export decoder and the edited frame.
+    const auto radius = static_cast<std::int64_t>(
+        std::min<std::size_t>(temporal_neighbors, (capacity - 3) / 2));
+    const auto first = std::max(track_.begin()->first, target.ordinal - radius);
+    const auto last = std::min(track_.rbegin()->first, target.ordinal + radius);
+    cache_.erase(cache_.begin(), cache_.lower_bound(first));
+    cache_.erase(cache_.upper_bound(last), cache_.end());
+    for (auto ordinal = first; ordinal <= last; ++ordinal) {
+        if (!cache_.contains(ordinal))
+            cache_.emplace(ordinal, CachedFrame{ordinal == target.ordinal ? target : reader_.read(ordinal, stop)});
+    }
+
+    std::vector<TemporalReference> references;
+    const long double time_base = static_cast<long double>(index_.info.time_base_num) / index_.info.time_base_den;
+    for (const int direction : {-1, 1}) {
+        const auto* previous = &target;
+        for (auto ordinal = target.ordinal + direction; ordinal >= first && ordinal <= last; ordinal += direction) {
+            check_cancelled(stop);
+            auto& source = cache_.at(ordinal);
+            const auto dt = std::abs(static_cast<long double>(source.frame.pts) - target.pts) * time_base;
+            if (dt > 0.5 || scene_boundary(previous->raster, source.frame.raster))
+                break;
+            previous = &source.frame;
+            const auto entry = track_.find(ordinal);
+            if (entry == track_.end() || entry->second.status != TrackStatus::confirmed ||
+                !entry->second.region || entry->second.region->regions.empty())
+                continue;
+            screen(source, *entry->second.region, stop);
+            references.push_back({source.frame.raster, *source.verified, source.obscured});
+        }
+    }
+    return collect_evidence(target.raster, edit, references, stop);
+}
+
+void restore_frame(Frame& frame, const Edit& edit, const Track* track, int iterations,
+                   std::stop_token stop, TemporalRestorer* temporal, std::vector<Rect>* observed) {
+    if (observed)
+        observed->clear();
     if (!track) {
         restore(frame.raster, frame.ordinal, edit, iterations, stop);
         return;
     }
     const auto found = track->find(frame.ordinal);
-    if (found != track->end() && found->second.status == TrackStatus::confirmed && found->second.region &&
-        frame.ordinal >= edit.first && frame.ordinal < edit.end) {
-        const auto& region = *found->second.region;
-        const Edit tracked{edit.first, edit.end, edit.roi, region.grid,
-                           FrameMask{frame.ordinal, region.regions}};
+    if (found == track->end() || found->second.status != TrackStatus::confirmed || !found->second.region ||
+        frame.ordinal < edit.first || frame.ordinal >= edit.end)
+        return;
+
+    const auto& region = *found->second.region;
+    const Edit tracked{edit.first, edit.end, edit.roi, region.grid, FrameMask{frame.ordinal, region.regions}};
+    if (!temporal) {
         restore(frame.raster, frame.ordinal, tracked, iterations, stop);
+        return;
+    }
+    const auto evidence = temporal->evidence(frame, tracked, stop);
+    restore(frame.raster, frame.ordinal, tracked, iterations, stop, evidence.samples.empty() ? nullptr : &evidence);
+    if (!observed || stop.stop_requested())
+        return;
+    const auto bounds = evidence.bounds;
+    std::vector<std::size_t> above, row;
+    for (int y = bounds.top; y < bounds.bottom; ++y) {
+        std::size_t previous = 0;
+        const auto add_run = [&](int left, int right) {
+            if (left == right)
+                return;
+            while (previous < above.size() && (*observed)[above[previous]].left < left)
+                ++previous;
+            if (previous < above.size()) {
+                const auto index = above[previous];
+                auto& rect = (*observed)[index];
+                if (rect.left == left && rect.right == right) {
+                    rect.bottom = y + 1;
+                    row.push_back(index);
+                    return;
+                }
+            }
+            row.push_back(observed->size());
+            observed->push_back({left, y, right, y + 1});
+        };
+        int start = bounds.left;
+        for (int x = bounds.left; x < bounds.right; ++x) {
+            if (evidence.at(x, y)->confidence > 0)
+                continue;
+            add_run(start, x);
+            start = x + 1;
+        }
+        add_run(start, bounds.right);
+        above.swap(row);
+        row.clear();
     }
 }
 
@@ -397,13 +502,16 @@ void export_video(const Media& media, const std::filesystem::path& source,
     if (!current)
         throw std::runtime_error("The source video has no readable frames.");
     auto writer = media.create(source, options);
+    std::optional<TemporalRestorer> temporal;
+    if (track)
+        temporal.emplace(media, source, index, *track);
     std::int64_t written = 0;
     while (current) {
         check_cancelled(stop);
         auto next = reader->next();
         if (next)
             current->duration = next->pts - current->pts;
-        restore_frame(*current, edit, track, 200, stop);
+        restore_frame(*current, edit, track, 200, stop, temporal ? &*temporal : nullptr);
         check_cancelled(stop);
         writer->write(*current, stop);
         progress(++written);
