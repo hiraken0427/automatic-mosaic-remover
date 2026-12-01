@@ -154,7 +154,7 @@ void verify_session(const mosaic::Media& media, const std::filesystem::path& inp
     require(session.examined() == 8 && session.proposals(0)->empty() && has(6, left),
             "A partial rescan did not replace only the examined prefix.");
     require(session.items().size() == 2 && session.items().at(left_id).saved &&
-            session.items().at(left_id).frames.at(0).regions.front() == clipped &&
+            session.items().at(left_id).frames.at(0).front().regions.front() == clipped &&
             !session.items().at(right_id).saved, "Rescanning changed approved or saved masks.");
 
     const auto plan = session.plan(index);
@@ -188,6 +188,84 @@ void verify_session(const mosaic::Media& media, const std::filesystem::path& inp
 
     export_session(media, input, index, plan, {output, Profile::lossless, false, false}, {}, [](auto) {});
     std::cout << "Full scan, cancellation prefix, saved and approved masks, gaps, and simultaneous edits passed.\n";
+}
+
+void verify_bulk_approval(const mosaic::Media& media, const std::filesystem::path& input,
+                          const std::filesystem::path& output, const mosaic::VideoIndex& index) {
+    using namespace mosaic;
+    const Rect image{0, 0, index.info.width, index.info.height};
+    const Candidate left{{8, 12, 4, 10}, {{20, 22, 100, 106}}, 1.0F};
+    const Candidate alternative{{6, 6, 2, 2}, {{14, 18, 110, 112}}, 0.85F};
+    const Candidate right{{10, 8, 4, 6}, {{134, 30, 214, 110}}, 0.8F};
+
+    MosaicSession session;
+    require(!session.has_scan_proposals(), "An empty session offered bulk approval.");
+    session.publish({{left, alternative}, {left, alternative, right}, {}, {}, {right}, {right}, {left}});
+    require(session.has_scan_proposals(), "A partial scan with candidates did not enable bulk approval.");
+    const auto saved = session.approve({{0, {{4, 4, 0, 0}, {{32, 40, 48, 60}}}}}, image, index);
+    session.save(saved);
+    std::stop_source stop;
+    bool cancelled = false;
+    try {
+        session.prepare_scan_approval(index, stop.get_token(), [&](auto count) {
+            if (count == 2)
+                stop.request_stop();
+        });
+    } catch (const std::runtime_error& error) {
+        cancelled = std::string_view(error.what()) == "Cancelled.";
+    }
+    require(cancelled && session.items().size() == 1, "Canceled bulk approval changed existing edits.");
+
+    const auto id = session.add_batch(session.prepare_scan_approval(index, {}, [](auto) {}));
+    require(id && session.items().at(id).batch && session.items().at(id).frames.size() == 5,
+            "Bulk approval lost simultaneous or returning candidates.");
+    require(session.prepare_scan_approval(index, {}, [](auto) {}).empty(),
+            "Repeated bulk approval would duplicate the edit.");
+    const auto manual = session.approve({{4, {right.grid, right.regions}}}, image, index);
+
+    const auto plan = session.plan(index);
+    require(plan.edits.size() == 5 && !plan.edits.contains(2) && !plan.edits.contains(3) && !plan.edits.contains(7),
+            "Bulk export included gaps or an unexamined frame.");
+    require(plan.intervals.size() == 4 &&
+            plan.intervals[0].id == saved && plan.intervals[0].saved &&
+            plan.intervals[1].id == id && plan.intervals[1].first == 0 && plan.intervals[1].last == 1 &&
+            plan.intervals[2].id == manual && plan.intervals[2].first == 4 && plan.intervals[2].last == 4 &&
+            plan.intervals[3].id == id && plan.intervals[3].first == 5 && plan.intervals[3].last == 6,
+            "Bulk intervals did not reflect manual priority and gaps.");
+    const auto contains = [](Rect rect, int x, int y) {
+        return rect.left <= x && x < rect.right && rect.top <= y && y < rect.bottom;
+    };
+    const auto grid_at = [&](const std::vector<TrackRegion>& groups, int x, int y) {
+        int width = 0;
+        for (const auto& group : groups)
+            if (std::ranges::any_of(group.regions, [&](Rect rect) { return contains(rect, x, y); })) {
+                require(!width, "Two grids write the same pixel after bulk approval.");
+                width = group.grid.width;
+            }
+        return width;
+    };
+    for (int y = 0; y < index.info.height; ++y)
+        for (int x = 0; x < index.info.width; ++x) {
+            const int expected = contains({32, 40, 48, 60}, x, y) ? 4 :
+                                 contains(left.regions.front(), x, y) ? 8 :
+                                 contains(alternative.regions.front(), x, y) ? 6 : 0;
+            require(grid_at(plan.edits.at(0), x, y) == expected, "Bulk approval lost pixels or assigned the wrong grid.");
+        }
+    require(grid_at(plan.edits.at(1), 180, 70) == right.grid.width,
+            "Bulk approval lost the disjoint candidate on a frame.");
+
+    MosaicSession local;
+    const Candidate candidates[]{left, alternative};
+    const Rect roi{23, 20, 70, 90};
+    const auto local_id = local.add_batch(local.prepare_frame_approval(1, candidates, roi, index));
+    require(local.items().at(local_id).frames.size() == 1 &&
+            local.items().at(local_id).frames.at(1).front().regions.front() == Rect{23, 22, 70, 90} &&
+            !local.plan(index).edits.contains(0), "Local bulk approval did not honor the frame and ROI.");
+    session.remove(id);
+    require(session.plan(index).edits.size() == 2, "Removing a batch removed manual or saved edits.");
+
+    export_session(media, input, index, plan, {output, Profile::lossless, false, false}, {}, [](auto) {});
+    std::cout << "Bulk approval, overlap priority, cancellation, and removal passed.\n";
 }
 
 void verify_long_session() {
@@ -256,6 +334,10 @@ int main(int argc, char** argv) {
         if (mode == "session") {
             verify_long_session();
             verify_session(media, input, output, index);
+            return 0;
+        }
+        if (mode == "bulk") {
+            verify_bulk_approval(media, input, output, index);
             return 0;
         }
         if (mode.starts_with("temporal")) {

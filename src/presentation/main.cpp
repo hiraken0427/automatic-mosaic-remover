@@ -87,7 +87,7 @@ fs::path path_from_input(const char* value) {
     return fs::path(std::u8string(utf8));
 }
 
-enum class Job { open, original, detect, scan, track, restored, export_video };
+enum class Job { open, original, detect, scan, approve, track, restored, export_video };
 
 struct Result {
     std::optional<VideoIndex> index;
@@ -98,6 +98,7 @@ struct Result {
     std::vector<Rect> observed{};
     std::vector<Rect> edited{};
     std::optional<ScannedFrames> scanned{};
+    std::optional<FrameRegions> batch{};
 };
 
 struct PendingExport {
@@ -183,6 +184,9 @@ public:
             ImGui::ProgressBar(static_cast<float>(progress_.load()) / index_->frames, {-1, 0},
                 ("Scanning " + std::to_string(progress_.load()) + " / " +
                  std::to_string(index_->frames)).c_str());
+        else if (running && job_ == Job::approve)
+            ImGui::ProgressBar(static_cast<float>(progress_.load()) / session_.examined(), {-1, 0},
+                              "Approving scan candidates...");
         else if (running && job_ == Job::track) {
             ImGui::TextUnformatted("Tracking selected range...");
             ImGui::ProgressBar(static_cast<float>(progress_.load()) / (last_ - first_ + 1));
@@ -295,6 +299,8 @@ private:
                 status_ = completed == static_cast<std::uint64_t>(index_->frames) ? "Scan complete." :
                     "Scan stopped after " + std::to_string(completed) + " frames. Examined frames are available.";
             }
+            if (result_.batch)
+                apply_batch(std::move(*result_.batch));
             if (result_.track) {
                 MosaicFrames confirmed;
                 const auto& existing = session_.items().at(active_item_).frames;
@@ -473,8 +479,9 @@ private:
                         const auto& row = rows[i];
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn();
-                        ImGui::TextColored(color(row.saved ? pink : green), "#%llu %s",
-                                           static_cast<unsigned long long>(row.id), row.saved ? "Saved" : "Approved");
+                        ImGui::TextColored(color(row.saved ? pink : green), "#%llu %s%s",
+                                           static_cast<unsigned long long>(row.id), row.batch ? "Batch " : "",
+                                           row.saved ? "Saved" : "Approved");
                         ImGui::TableNextColumn();
                         ImGui::TextUnformatted(pending.times[i].c_str());
                         ImGui::TableNextColumn();
@@ -527,21 +534,27 @@ private:
         accepted_.reset();
         if (!id)
             return;
-        const auto& frames = session_.items().at(id).frames;
+        const auto& item = session_.items().at(id);
+        if (item.batch)
+            return;
+        const auto& frames = item.frames;
         auto anchor = frames.find(shown_ - 1);
         if (anchor == frames.end())
             anchor = frames.begin();
-        accepted_ = FrameMask{anchor->first, anchor->second.regions};
-        grid_ = anchor->second.grid;
+        const auto& region = anchor->second.front();
+        accepted_ = FrameMask{anchor->first, region.regions};
+        grid_ = region.grid;
     }
 
     MosaicId approved_candidate(std::int64_t ordinal, const TrackRegion& region) const {
         const auto grid = region.grid;
         for (const auto& [id, item] : session_.items()) {
-            const auto frame = item.frames.find(ordinal);
-            if (frame == item.frames.end() || frame->second.regions != region.regions)
+            if (item.batch)
                 continue;
-            const auto saved = frame->second.grid;
+            const auto frame = item.frames.find(ordinal);
+            if (frame == item.frames.end() || frame->second.front().regions != region.regions)
+                continue;
+            const auto saved = frame->second.front().grid;
             if (grid.width == saved.width && grid.height == saved.height &&
                 grid.phase_x == saved.phase_x && grid.phase_y == saved.phase_y)
                 return id;
@@ -575,6 +588,19 @@ private:
                   std::to_string(active_item_) + ".";
     }
 
+    void apply_batch(FrameRegions frames) {
+        const auto count = frames.size();
+        const auto id = session_.add_batch(std::move(frames));
+        if (!id) {
+            status_ = "All detected pixels are already approved.";
+            return;
+        }
+        select_item(id);
+        clear_preview();
+        status_ = "Approved all candidates on " + std::to_string(count) +
+                  (count == 1 ? " frame. Batch #" : " frames. Batch #") + std::to_string(id) + ".";
+    }
+
     void detection_controls() {
         if (ImGui::Button("Scan all frames"))
             request([this] {
@@ -586,6 +612,18 @@ private:
                 clear_preview();
             });
         ImGui::SetItemTooltip("Inspect every frame across the full image.");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!session_.has_scan_proposals());
+        if (ImGui::Button("Approve all candidates"))
+            request([this] {
+                start(Job::approve, [this, index = *index_](std::stop_token stop) {
+                    Result result;
+                    result.batch = session_.prepare_scan_approval(index, stop, [this](auto count) { progress_ = count; });
+                    return result;
+                });
+            });
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Approve candidates from all examined frames. The highest-ranked grid owns overlapping pixels.");
         ImGui::SameLine();
         if (ImGui::Button("Detect mosaic"))
             request([this] {
@@ -677,7 +715,8 @@ private:
                 request([this] { approve_candidate(true); });
             ImGui::SetItemTooltip("Approve unique nearby matches with the same grid up to a gap or ambiguity.");
         }
-        if (active_item_ && !session_.items().at(active_item_).frames.contains(shown_ - 1)) {
+        const bool can_add_to_selected = accepted_ && !session_.items().at(active_item_).frames.contains(shown_ - 1);
+        if (can_add_to_selected) {
             ImGui::SameLine();
             if (ImGui::Button("Add to selected"))
                 request([this] { approve_candidate(false, active_item_); });
@@ -689,6 +728,15 @@ private:
                 if (selected_candidate_ && selected_candidate_ >= candidates_.size())
                     --selected_candidate_;
             }
+            if (!can_add_to_selected)
+                ImGui::SameLine();
+            if (ImGui::Button("Approve all here") && !candidates_.empty())
+                request([this] {
+                    if (shown_ < first_ || shown_ > last_)
+                        throw std::invalid_argument("Include this frame in the selected range.");
+                    apply_batch(session_.prepare_frame_approval(shown_ - 1, candidates_, roi_, *index_));
+                });
+            ImGui::SetItemTooltip("Approve every displayed candidate in the current frame and ROI.");
         }
     }
 
@@ -696,12 +744,12 @@ private:
         if (session_.items().empty())
             return;
         const auto item_label = [](MosaicId id, const MosaicItem& item) {
-            return "#" + std::to_string(id) + (item.saved ? " Saved" : " Approved") +
-                   " (" + std::to_string(item.frames.size()) + " frames)";
+            return "#" + std::to_string(id) + (item.batch ? " Batch" : "") + (item.saved ? " Saved" : " Approved") +
+                   " (" + std::to_string(item.frames.size()) + (item.frames.size() == 1 ? " frame)" : " frames)");
         };
         const auto& items = session_.items();
         const auto label = active_item_ ? item_label(active_item_, items.at(active_item_)) : "Select mosaic";
-        ImGui::SetNextItemWidth(190);
+        ImGui::SetNextItemWidth(240);
         if (ImGui::BeginCombo("##mosaics", label.c_str())) {
             if (ImGui::Selectable("Use manual ROI", active_item_ == 0))
                 select_item(0);
@@ -888,10 +936,12 @@ private:
                     const auto mask = item.frames.find(shown_ - 1);
                     if (item.saved != saved || mask == item.frames.end())
                         continue;
-                    fill_mask(mask->second.regions, saved ? pink : green);
-                    if (id == active_item_) {
-                        const auto [a, b] = corners(track_bounds(mask->second.regions));
-                        draw->AddRect(a, b, (saved ? pink : green) | IM_COL32_A_MASK);
+                    for (const auto& region : mask->second) {
+                        fill_mask(region.regions, saved ? pink : green);
+                        if (id == active_item_) {
+                            const auto [a, b] = corners(track_bounds(region.regions));
+                            draw->AddRect(a, b, (saved ? pink : green) | IM_COL32_A_MASK);
+                        }
                     }
                 }
         } else if (show_evidence_) {

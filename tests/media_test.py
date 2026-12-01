@@ -223,22 +223,28 @@ def session_fixture(tmp):
 
 def verify_session(binary, tmp):
     source, width, height = session_fixture(tmp)
-    output = tmp / "session-export.mkv"
-    print(command(binary, str(source), str(output), "lossless", "session").decode().strip())
-    left, right = (24, 24, 98, 102), (134, 30, 214, 110)
-    targets = {0: {left}, 1: {left, right}, 4: {right}, 5: {right}, 6: {left}}
-    original, restored = rgb(source), rgb(output)
-    assert len(original) == len(restored) == width * height * 8 * 3
-    changed = set()
-    for i, (a, b) in enumerate(zip(original, restored)):
-        if a != b:
-            ordinal, pixel = divmod(i // 3, width * height)
-            y, x = divmod(pixel, width)
-            mask = next((box for box in targets.get(ordinal, ()) if box[0] <= x < box[2] and box[1] <= y < box[3]),
-                        None)
-            assert mask, (ordinal, x, y)
-            changed.add((ordinal, mask))
-    assert changed == {(ordinal, box) for ordinal, masks in targets.items() for box in masks}
+    clipped, left, fringe, right = (24, 24, 98, 102), (20, 22, 100, 106), (14, 18, 110, 112), (134, 30, 214, 110)
+    cases = {
+        "session": {0: (clipped,), 1: (clipped, right), 4: (right,), 5: (right,), 6: (clipped,)},
+        "bulk": {0: (fringe,), 1: (fringe, right), 4: (right,), 5: (right,), 6: (left,)},
+    }
+    original = rgb(source)
+    for mode, targets in cases.items():
+        output = tmp / f"{mode}-export.mkv"
+        print(command(binary, str(source), str(output), "lossless", mode).decode().strip())
+        restored = rgb(output)
+        assert len(original) == len(restored) == width * height * 8 * 3
+        changed = set()
+        for i, (a, b) in enumerate(zip(original, restored)):
+            if a != b:
+                ordinal, pixel = divmod(i // 3, width * height)
+                y, x = divmod(pixel, width)
+                mask = next((box for box in targets.get(ordinal, ())
+                             if box[0] <= x < box[2] and box[1] <= y < box[3]), None)
+                assert mask, (mode, ordinal, x, y)
+                changed.add((ordinal, mask))
+        assert changed == {(ordinal, box) for ordinal, masks in targets.items() for box in masks}
+
 
 
 def main(binary, tmp):

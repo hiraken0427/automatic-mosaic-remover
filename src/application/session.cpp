@@ -25,6 +25,42 @@ bool overlaps(const TrackRegion& a, const TrackRegion& b) {
     });
 }
 
+std::vector<Rect> uncovered(std::span<const Rect> regions, std::span<const Rect> covered, Rect clip) {
+    std::vector<Rect> remaining;
+    for (const auto rect : regions) {
+        const auto clipped = intersect(rect, clip);
+        if (!clipped.empty())
+            remaining.push_back(clipped);
+    }
+    const auto bounds = track_bounds(remaining);
+    std::vector<Rect> pieces;
+    for (const auto occupied : covered) {
+        if (intersect(bounds, occupied).empty())
+            continue;
+        pieces.clear();
+        for (const auto rect : remaining) {
+            const auto overlap = intersect(rect, occupied);
+            if (overlap.empty()) {
+                pieces.push_back(rect);
+                continue;
+            }
+            const Rect outside[] = {
+                {rect.left, rect.top, rect.right, overlap.top},
+                {rect.left, overlap.bottom, rect.right, rect.bottom},
+                {rect.left, overlap.top, overlap.left, overlap.bottom},
+                {overlap.right, overlap.top, rect.right, overlap.bottom},
+            };
+            for (const auto part : outside)
+                if (!part.empty())
+                    pieces.push_back(part);
+        }
+        remaining.swap(pieces);
+        if (remaining.empty())
+            break;
+    }
+    return remaining;
+}
+
 std::uint64_t elapsed_seconds(const VideoIndex& index, std::int64_t pts) {
     const auto ticks = static_cast<std::uint64_t>(pts) - static_cast<std::uint64_t>(index.timing->front().pts);
     const auto num = static_cast<std::uint64_t>(index.info.time_base_num);
@@ -73,6 +109,7 @@ void MosaicSession::publish(ScannedFrames frames) {
         return;
     if (frames.size() < examined())
         frames.insert(frames.end(), scanned_->begin() + frames.size(), scanned_->end());
+    has_scan_proposals_ = std::ranges::any_of(frames, [](const auto& list) { return !list.empty(); });
     scanned_ = std::make_shared<ScannedFrames>(std::move(frames));
 }
 
@@ -89,15 +126,77 @@ MosaicId MosaicSession::approve(MosaicFrames frames, Rect clip, const VideoIndex
     std::erase_if(frames, [](const auto& entry) { return entry.second.regions.empty(); });
     if (frames.empty())
         throw std::invalid_argument("There are no mosaic pixels in the selected region.");
+    const auto id = existing ? existing : next_id_;
+    FrameRegions addition;
+    for (auto& [ordinal, region] : frames)
+        addition[ordinal].push_back(std::move(region));
     if (existing) {
-        auto& current = items_.at(existing).frames;
-        if (std::ranges::any_of(frames, [&](const auto& entry) { return current.contains(entry.first); }))
+        auto& current = items_.at(id).frames;
+        if (std::ranges::any_of(addition, [&](const auto& entry) { return current.contains(entry.first); }))
             throw std::invalid_argument("The selected mosaic already has a mask on that frame.");
-        current.merge(frames);
-        return existing;
+        current.merge(addition);
+    } else {
+        items_.emplace(id, MosaicItem{false, std::move(addition)});
+        ++next_id_;
     }
-    const auto id = next_id_++;
-    items_.emplace(id, MosaicItem{false, std::move(frames)});
+    return id;
+}
+
+std::vector<TrackRegion> MosaicSession::unapproved_regions(std::int64_t ordinal,
+                                                           std::span<const Candidate> candidates, Rect clip) const {
+    std::vector<Rect> covered;
+    for (const auto& [id, item] : items_) {
+        const auto frame = item.frames.find(ordinal);
+        if (frame != item.frames.end())
+            for (const auto& group : frame->second)
+                covered.insert(covered.end(), group.regions.begin(), group.regions.end());
+    }
+    std::vector<TrackRegion> edits;
+    // The detector lists candidates in ranked order. Earlier grids claim shared pixels first.
+    for (const auto& candidate : candidates) {
+        auto regions = uncovered(candidate.regions, covered, clip);
+        if (regions.empty())
+            continue;
+        covered.insert(covered.end(), regions.begin(), regions.end());
+        edits.push_back({candidate.grid, std::move(regions)});
+    }
+    return edits;
+}
+
+FrameRegions MosaicSession::prepare_scan_approval(const VideoIndex& index, std::stop_token stop,
+                                                   const Progress& progress) const {
+    FrameRegions frames;
+    for (std::size_t ordinal = 0; ordinal < examined(); ++ordinal) {
+        check_cancelled(stop);
+        const auto& candidates = (*scanned_)[ordinal];
+        if (!candidates.empty()) {
+            auto groups = unapproved_regions(static_cast<std::int64_t>(ordinal), candidates, image_bounds(index));
+            if (!groups.empty())
+                frames.emplace(ordinal, std::move(groups));
+        }
+        progress(static_cast<std::int64_t>(ordinal + 1));
+    }
+    check_cancelled(stop);
+    return frames;
+}
+
+FrameRegions MosaicSession::prepare_frame_approval(std::int64_t ordinal, std::span<const Candidate> candidates,
+                                                    Rect clip, const VideoIndex& index) const {
+    if (ordinal < 0 || ordinal >= index.frames)
+        throw std::invalid_argument("Select a frame inside the video.");
+    auto groups = unapproved_regions(ordinal, candidates, intersect(clip, image_bounds(index)));
+    FrameRegions frames;
+    if (!groups.empty())
+        frames.emplace(ordinal, std::move(groups));
+    return frames;
+}
+
+MosaicId MosaicSession::add_batch(FrameRegions frames) {
+    if (frames.empty())
+        return 0;
+    const auto id = next_id_;
+    items_.emplace(id, MosaicItem{false, std::move(frames), true});
+    ++next_id_;
     return id;
 }
 
@@ -138,43 +237,61 @@ ExportPlan MosaicSession::plan(const VideoIndex& index, std::optional<std::int64
     const auto needed_first = preview ? std::max<std::int64_t>(0, *preview - temporal_neighbors) : 0;
     const auto needed_end = preview ? std::min<std::int64_t>(index.frames, *preview + temporal_neighbors + 1)
                                     : index.frames;
-    for (const auto& [id, item] : items_) {
-        std::optional<EditInterval> interval;
-        auto entry = item.frames.lower_bound(needed_first);
-        for (; entry != item.frames.end() && entry->first < needed_end; ++entry) {
-            const auto& [ordinal, region] = *entry;
-            auto blocker = plan.blockers.try_emplace(
-                ordinal, TrackFrame{TrackStatus::confirmed, TrackReason::none, TrackSource::manual,
-                                    TrackRegion{region.grid, {}}}).first;
-            auto& blocked = blocker->second.region->regions;
-            blocked.insert(blocked.end(), region.regions.begin(), region.regions.end());
-            if (preview && ordinal != *preview)
+    // Explicit edits, including saved edits, take priority over automatic batches.
+    for (const bool batch : {false, true}) {
+        for (const auto& [id, item] : items_) {
+            if (item.batch != batch)
                 continue;
-            auto& groups = plan.edits[ordinal];
-            auto same = groups.end();
-            for (auto group = groups.begin(); group != groups.end(); ++group) {
-                if (equivalent(group->grid, region.grid))
-                    same = group;
-                else if (overlaps(*group, region))
-                    throw std::invalid_argument("Incompatible grids overlap on frame " +
-                        std::to_string(ordinal + 1) + ". Review the approved or saved mosaics.");
+            std::optional<EditInterval> interval;
+            for (auto entry = item.frames.lower_bound(needed_first);
+                 entry != item.frames.end() && entry->first < needed_end; ++entry) {
+                const auto& [ordinal, regions] = *entry;
+                auto blocker = plan.blockers.try_emplace(
+                    ordinal, TrackFrame{TrackStatus::confirmed, TrackReason::none, TrackSource::manual,
+                                        TrackRegion{regions.front().grid, {}}}).first;
+                auto& blocked = blocker->second.region->regions;
+                const bool render = !preview || ordinal == *preview;
+                bool writes_pixels = false;
+                for (const auto& region : regions) {
+                    auto effective = batch && render ? uncovered(region.regions, blocked, image_bounds(index))
+                                                     : region.regions;
+                    if (effective.empty())
+                        continue;
+                    blocked.insert(blocked.end(), effective.begin(), effective.end());
+                    if (!render)
+                        continue;
+                    auto& groups = plan.edits[ordinal];
+                    auto same = groups.end();
+                    for (auto group = groups.begin(); group != groups.end(); ++group) {
+                        if (equivalent(group->grid, region.grid))
+                            same = group;
+                        else if (!batch && overlaps(*group, region))
+                            throw std::invalid_argument("Incompatible grids overlap on frame " +
+                                std::to_string(ordinal + 1) + ". Review the approved or saved mosaics.");
+                    }
+                    if (same == groups.end())
+                        groups.push_back({region.grid, std::move(effective)});
+                    else
+                        same->regions.insert(same->regions.end(), effective.begin(), effective.end());
+                    writes_pixels = true;
+                }
+                if (!writes_pixels)
+                    continue;
+                if (interval && interval->last + 1 == ordinal)
+                    interval->last = ordinal;
+                else {
+                    if (interval)
+                        plan.intervals.push_back(*interval);
+                    interval = EditInterval{id, item.saved, ordinal, ordinal, batch};
+                }
             }
-            if (same == groups.end())
-                groups.push_back(region);
-            else
-                same->regions.insert(same->regions.end(), region.regions.begin(), region.regions.end());
-            if (interval && interval->last + 1 == ordinal)
-                interval->last = ordinal;
-            else {
-                if (interval)
-                    plan.intervals.push_back(*interval);
-                interval = EditInterval{id, item.saved, ordinal, ordinal};
-            }
+            if (interval)
+                plan.intervals.push_back(*interval);
         }
-        if (interval)
-            plan.intervals.push_back(*interval);
     }
-    std::ranges::stable_sort(plan.intervals, {}, &EditInterval::first);
+    std::ranges::sort(plan.intervals, {}, [](const EditInterval& interval) {
+        return std::pair{interval.first, interval.id};
+    });
     return plan;
 }
 
